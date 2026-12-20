@@ -1,0 +1,23 @@
+async function req(method, path, body) {
+  const r = await fetch(path, {
+    method,
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const data = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(data.detail || `${r.status} ${r.statusText}`)
+  return data
+}
+
+export const api = {
+  state: () => req('GET', '/api/state'),
+  health: () => req('GET', '/api/health'),
+  scenarios: () => req('GET', '/api/scenarios'),
+  newSession: (cfg) => req('POST', '/api/session', cfg),
+  patchSession: (cfg) => req('PATCH', '/api/session', cfg),
+  chat: (message) => req('POST', '/api/chat', { message }),
+  // Approvals go straight to the firewall with the signed id. Never through chat.
+  approve: (id, signature, edits) => req('POST', `/api/approvals/${id}/approve`, { signature, edits }),
+  deny: (id, signature) => req('POST', `/api/approvals/${id}/deny`, { signature }),
+  undo: (kind, id) => req('POST', '/api/undo', { kind, id }),
+}

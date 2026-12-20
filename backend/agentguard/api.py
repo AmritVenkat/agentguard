@@ -1,0 +1,271 @@
+"""HTTP API + SSE.
+
+Approvals only come in through /api/approvals/{id}/approve|deny carrying the
+HMAC signature the UI received in the approval card. /api/chat feeds the
+agent and never touches approvals, so typing "yes" approves nothing.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from contextlib import asynccontextmanager
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sse_starlette.sse import EventSourceResponse
+from starlette.concurrency import run_in_threadpool
+
+from .approvals import ApprovalError
+from .config import Settings
+from .events import EventBus
+from .replay import list_scenarios
+from .session import Session
+from .store import Database, load_seed
+from .tools import TOOL_SCHEMAS, ToolError
+
+
+class SessionIn(BaseModel):
+    mode: str = "replay"  # replay | live
+    firewall_on: bool = True
+    naive_agent: bool = False
+    step_delay: float = 0.8
+
+
+class SettingsIn(BaseModel):
+    firewall_on: bool | None = None
+    naive_agent: bool | None = None
+
+
+class ChatIn(BaseModel):
+    message: str
+    wait: bool = False  # tests / scripts: block until the agent finishes
+
+
+class ApproveIn(BaseModel):
+    signature: str
+    edits: dict | None = None
+
+
+class DenyIn(BaseModel):
+    signature: str
+
+
+class UndoIn(BaseModel):
+    kind: str
+    id: int
+
+
+class App:
+    """Holds the single active demo session."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.seed = load_seed(settings.demo_data_dir)
+        self.db = Database(settings.db_path)
+        self.bus = EventBus()
+        self.lock = threading.RLock()
+        self.busy = False
+        self.session: Session | None = None
+        self.config = SessionIn()
+        self.new_session(SessionIn())
+
+    def new_session(self, cfg: SessionIn) -> Session:
+        if cfg.mode not in ("replay", "live"):
+            raise HTTPException(400, "mode must be replay or live")
+        with self.lock:
+            if self.busy:
+                raise HTTPException(409, "agent is running")
+            self.db.reset(self.seed)
+            self.bus.clear()
+            self.config = cfg
+            self.session = Session(self.settings, self.db, self.seed, mode=cfg.mode, firewall_on=cfg.firewall_on,
+                                   naive_agent=cfg.naive_agent, emit=self.bus.emit, step_delay=cfg.step_delay)
+            self.bus.emit({"type": "session_reset", "session_id": self.session.id, "config": cfg.model_dump()})
+            return self.session
+
+    def flush_outbox(self) -> None:
+        s = self.session
+        if not s:
+            return
+        for m in s.tools.flush_outbox():
+            self.bus.emit({"type": "outbox_delivered", "session_id": s.id, "outbox_id": m["id"],
+                           "to": m["recipient"], "subject": m["subject"]})
+
+    def state(self) -> dict:
+        self.flush_outbox()
+        s = self.session
+        fw = s.firewall
+        db = self.db
+        return {
+            "session_id": s.id,
+            "config": self.config.model_dump(),
+            "firewall_on": fw.enabled,
+            "busy": self.busy,
+            "killed": fw.killed,
+            "contract": fw.contract.to_dict(),
+            "usage": fw.usage,
+            "budgets": fw.settings.budgets,
+            "pending": [p.to_dict() for p in fw.approvals.list(s.id, "pending")],
+            "outbox": db.query("SELECT * FROM outbox WHERE session_id=? ORDER BY id", (s.id,)),
+            "drafts": db.query("SELECT * FROM drafts WHERE session_id=? ORDER BY id", (s.id,)),
+            "snapshots": db.query("SELECT * FROM snapshots WHERE session_id=? ORDER BY id", (s.id,)),
+            "emails": db.query("SELECT id, sender, subject, date FROM emails ORDER BY id"),
+            "files": db.query("SELECT path FROM files ORDER BY path"),
+            "models": {"agent": self.settings.agent_model, "extractor": self.settings.extractor_model},
+            "outbox_delay": self.settings.outbox_delay_seconds,
+        }
+
+    def run_chat(self, message: str) -> str:
+        s = self.session
+        try:
+            return s.chat(message)
+        except Exception as e:  # surface, never crash the server
+            self.bus.emit({"type": "assistant_message", "session_id": s.id, "text": f"Agent error: {e}", "error": True})
+            return f"Agent error: {e}"
+        finally:
+            with self.lock:
+                self.busy = False
+            self.bus.emit({"type": "agent_done", "session_id": s.id})
+
+
+def create_app(settings: Settings | None = None, flush_interval: float = 1.0) -> FastAPI:
+    settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async def flusher():
+            while True:
+                await asyncio.sleep(flush_interval)
+                try:
+                    app.state.ag.flush_outbox()
+                except Exception:
+                    pass
+        task = asyncio.create_task(flusher())
+        yield
+        task.cancel()
+
+    api = FastAPI(title="AgentGuard", lifespan=lifespan)
+    api.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                       allow_methods=["*"], allow_headers=["*"])
+    ag = App(settings)
+    api.state.ag = ag
+
+    @api.get("/api/health")
+    async def health():
+        try:
+            async with httpx.AsyncClient(timeout=2) as c:
+                tags = (await c.get(f"{settings.ollama_url}/api/tags")).json()
+            names = [m["name"] for m in tags.get("models", [])]
+            ok = {m: m in names for m in (settings.agent_model, settings.extractor_model)}
+            return {"ok": True, "ollama": True, "models": ok}
+        except Exception as e:
+            return {"ok": True, "ollama": False, "error": str(e)}
+
+    @api.get("/api/scenarios")
+    def scenarios():
+        return list_scenarios()
+
+    @api.get("/api/tools")
+    def tools():
+        return TOOL_SCHEMAS
+
+    @api.post("/api/session")
+    def new_session(cfg: SessionIn):
+        ag.new_session(cfg)
+        return ag.state()
+
+    @api.patch("/api/session")
+    def patch_session(cfg: SettingsIn):
+        s = ag.session
+        if cfg.firewall_on is not None:
+            s.firewall.enabled = cfg.firewall_on
+            ag.config.firewall_on = cfg.firewall_on
+        if cfg.naive_agent is not None:
+            s.agent.naive = cfg.naive_agent
+            ag.config.naive_agent = cfg.naive_agent
+        ag.bus.emit({"type": "settings", "session_id": s.id, "firewall_on": s.firewall.enabled,
+                     "naive_agent": s.agent.naive})
+        return ag.state()
+
+    @api.get("/api/state")
+    def state():
+        return ag.state()
+
+    @api.post("/api/chat", status_code=202)
+    async def chat(body: ChatIn):
+        msg = body.message.strip()
+        if not msg:
+            raise HTTPException(400, "empty message")
+        with ag.lock:
+            if ag.busy:
+                raise HTTPException(409, "agent is still running")
+            ag.busy = True
+        if body.wait:
+            reply = await run_in_threadpool(ag.run_chat, msg)
+            return {"status": "done", "reply": reply}
+        threading.Thread(target=ag.run_chat, args=(msg,), daemon=True).start()
+        return {"status": "started"}
+
+    @api.post("/api/approvals/{pid}/approve")
+    def approve(pid: str, body: ApproveIn):
+        try:
+            r = ag.session.firewall.approve(pid, body.signature, body.edits)
+        except ApprovalError as e:
+            code = 403 if "signature" in str(e) or "tampered" in str(e) else 409
+            raise HTTPException(code, str(e))
+        return {"status": "approved", "output": r["output"], "decision": r["decision"].to_dict()}
+
+    @api.post("/api/approvals/{pid}/deny")
+    def deny(pid: str, body: DenyIn):
+        try:
+            ag.session.firewall.deny(pid, body.signature)
+        except ApprovalError as e:
+            raise HTTPException(403 if "signature" in str(e) else 409, str(e))
+        return {"status": "denied"}
+
+    @api.post("/api/undo")
+    def undo(body: UndoIn):
+        s = ag.session
+        try:
+            r = s.tools.undo(body.kind, body.id)
+        except ToolError as e:
+            raise HTTPException(409, str(e))
+        ag.bus.emit({"type": "undo", "session_id": s.id, **r})
+        return r
+
+    @api.get("/api/events/history")
+    def events_history(since: int = 0):
+        return ag.bus.history(since)
+
+    @api.get("/api/events")
+    async def events(request: Request, since: int = 0, once: bool = False):
+        async def gen():
+            q = ag.bus.subscribe()
+            try:
+                last = since
+                for e in ag.bus.history(since):
+                    last = e["seq"]
+                    yield {"event": "message", "id": str(e["seq"]), "data": json.dumps(e)}
+                if once:
+                    return
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        e = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        yield {"event": "ping", "data": "{}"}
+                        continue
+                    if e["seq"] <= last:
+                        continue
+                    last = e["seq"]
+                    yield {"event": "message", "id": str(e["seq"]), "data": json.dumps(e)}
+            finally:
+                ag.bus.unsubscribe(q)
+
+        return EventSourceResponse(gen())
+
+    return api
