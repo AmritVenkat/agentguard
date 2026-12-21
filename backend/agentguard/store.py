@@ -35,6 +35,11 @@ class Database:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            for t in ("outbox", "drafts"):  # migrate DBs created before attachments existed
+                try:
+                    self.conn.execute(f"ALTER TABLE {t} ADD COLUMN attachments TEXT DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self.lock:

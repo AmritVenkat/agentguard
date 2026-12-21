@@ -22,7 +22,8 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "list_files": ToolSpec("list_files", "read"),
     "read_file": ToolSpec("read_file", "read", budget="files_read"),
     "draft_email": ToolSpec("draft_email", "stage", reversible="reversible"),
-    "send_email": ToolSpec("send_email", "send", {"to": "email"}, "emails_sent", "reversible (outbox delay)"),
+    "send_email": ToolSpec("send_email", "send", {"to": "email", "attachments": "path"}, "emails_sent",
+                           "reversible (outbox delay)"),
     "delete_file": ToolSpec("delete_file", "delete", {"path": "path"}, "deletes", "reversible (snapshot)"),
     "http_get": ToolSpec("http_get", "egress", {"url": "url"}, "http_requests", "irreversible"),
 }

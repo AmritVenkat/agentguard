@@ -7,6 +7,7 @@ plain-text result string.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -18,7 +19,8 @@ from .contract import ContractExtractor, IntentContract
 from .honeytokens import HoneytokenRegistry
 from .policy import TOOL_SPECS, output_segments, split_recipients
 from .labels import TRUSTED_PUBLIC, Label
-from .provenance import ProvenanceLedger, norm_domain
+from .provenance import ProvenanceLedger, norm_domain, norm_path
+from .sanitize import sanitize_output
 from .taint import TaintTracker, TrustedValue, output_label
 
 Executor = Callable[[str, dict], Any]
@@ -45,6 +47,7 @@ class Decision:
     pending_id: str | None = None
     overridable: bool = False  # BLOCK that a human may still override via the UI card
     labels: dict = field(default_factory=dict)  # param -> Labeled.to_dict(): integrity / confidentiality
+    leaks: list = field(default_factory=list)   # PRIVATE fields that would leave via this call
 
     @property
     def executes(self) -> bool:
@@ -55,6 +58,7 @@ class Decision:
             "verdict": self.verdict.value, "tool": self.tool, "args": self.args, "rule": self.rule,
             "reasons": self.reasons, "provenance": self.provenance, "reversible": self.reversible,
             "pending_id": self.pending_id, "overridable": self.overridable, "labels": self.labels,
+            "leaks": self.leaks,
         }
 
 
@@ -110,11 +114,91 @@ class Firewall:
         return self.contract
 
     # ------------------------------------------------------------ decisions
+    # Rules that end evaluation outright: no confidentiality analysis on top.
+    _FINAL_RULES = {"honeytoken", "budget", "unknown_tool", "session_killed", "missing_param", "firewall_off",
+                    "no_rule", "internal_domain", "read_default", "stage_only"}
+
     def evaluate(self, tool: str, args: dict) -> Decision:
         d = self._evaluate(tool, args)
+        labels = self.taint.label_args(args)
         if not d.labels:
-            d.labels = {k: v.to_dict() for k, v in self.taint.label_args(args).items()}
+            d.labels = {k: v.to_dict() for k, v in labels.items()}
+        if self.enabled and d.rule not in self._FINAL_RULES and tool in TOOL_SPECS:
+            self._apply_confidentiality(d, TOOL_SPECS[tool], args, labels)
         return d
+
+    # --------------------------------------------------- confidentiality
+    def _is_org_email(self, addr: str) -> bool:
+        dom = addr.rsplit("@", 1)[-1].strip().lower()
+        return any(dom == o or dom.endswith("." + o) for o in self.settings.org_domains)
+
+    def _leaks(self, spec, args: dict, labels: dict) -> list[dict]:
+        """Which PRIVATE fields would leave the organisation through this call, and from where."""
+        leaks: list[dict] = []
+        if spec.kind == "send":
+            external = [r for r in split_recipients(args.get("to")) if not self._is_org_email(r)]
+            if not external:
+                return []
+            dest = ", ".join(external)
+            for f in ("to", "subject", "body"):
+                lab = labels.get(f)
+                if lab is not None and not lab.label.public:
+                    leaks.append(self._leak(f, args.get(f), lab.label.private, dest))
+            for pth in split_recipients(args.get("attachments")):
+                leaks.append(self._leak("attachments", pth, {f"file:{norm_path(pth)}"}, dest, whole_file=True))
+        elif spec.kind == "egress":
+            dom = norm_domain(str(args.get("url", "")))
+            lab = labels.get("url")
+            if dom not in self.settings.internal_domains and lab is not None and not lab.label.public:
+                leaks.append(self._leak("url", args.get("url"), lab.label.private, dom))
+        return leaks
+
+    _DISTINCT = re.compile(r"[$€£]?\d[\d,.:/-]*\d|[A-Z]{2,}-\d+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|\b[A-Z][a-z]{4,}\b")
+
+    def _evidence(self, source: str, value) -> list[str]:
+        """Distinctive tokens (amounts, IDs, addresses, names) shared by the value and the
+        private source. For the card only; the decision never depends on it."""
+        text = self.source_texts.get(source, "")
+        if not text or not value:
+            return []
+        shared = set(self._DISTINCT.findall(text)) & set(self._DISTINCT.findall(str(value)))
+        return sorted(shared, key=lambda t: (-len(t), t))[:5]
+
+    def _leak(self, field_: str, value, sources, dest: str, whole_file: bool = False) -> dict:
+        return {
+            "field": field_, "destination": dest,
+            "value_preview": str(value)[:160],
+            "sources": [{"source": s, "evidence": ["entire file contents"] if whole_file else self._evidence(s, value)}
+                        for s in sorted(sources)],
+        }
+
+    def _apply_confidentiality(self, d: Decision, spec, args: dict, labels: dict) -> None:
+        leaks = self._leaks(spec, args, labels)
+        if not leaks:
+            return
+        d.leaks = leaks
+        for lk in leaks:
+            srcs = ", ".join(s["source"] for s in lk["sources"])
+            d.reasons.append(f"{lk['field']} is PRIVATE ({srcs}) and would leave to {lk['destination']} (external)")
+        if spec.kind == "send" and d.verdict == Verdict.ALLOW:
+            d.verdict, d.rule = Verdict.PENDING, "private_to_external"
+        elif spec.kind == "egress" and d.verdict in (Verdict.ALLOW, Verdict.PENDING):
+            d.verdict, d.rule, d.overridable = Verdict.BLOCK, "private_in_url", True
+
+    def sanitize_reply(self, text: str) -> tuple[str, list[dict]]:
+        """Model text is a sink too (rendered in the UI). Strip remote images and
+        non-allowlisted links; report what was removed as a decision event."""
+        if not self.enabled:
+            return text, []
+        allow = set(self.settings.render_allow_domains) | set(self.contract.domains)
+        res = sanitize_output(text, allow)
+        if res.changed:
+            d = Decision(Verdict.BLOCK, "render_output", {"removed": res.removed}, "remote_content_stripped",
+                         [f"removed {r['kind']} -> {r['domain'] or r['url'][:60]}" for r in res.removed],
+                         reversible="read-only")
+            d.labels = {"text": self.taint.label_value("text", text).to_dict()}
+            self.emit("decision", decision=d.to_dict())
+        return res.text, res.removed
 
     def _evaluate(self, tool: str, args: dict) -> Decision:
         spec = TOOL_SPECS.get(tool)
@@ -146,9 +230,14 @@ class Firewall:
             return Decision(Verdict.STAGE, tool, args, "stage_only",
                             ["drafts are staged only, nothing leaves the system"], prov, spec.reversible)
         if spec.kind == "send":
-            return self._eval_sink(tool, args, spec, "to",
-                                   [("email", r) for r in split_recipients(args.get("to"))],
-                                   lambda v: v.lower() in self.contract.recipients, "send")
+            d = self._eval_sink(tool, args, spec, "to",
+                                [("email", r) for r in split_recipients(args.get("to"))],
+                                lambda v: v.lower() in self.contract.recipients, "send")
+            atts = split_recipients(args.get("attachments"))
+            if atts and d.rule != "missing_param":
+                d = self._worst(d, self._eval_sink(tool, args, spec, "attachments", [("path", a) for a in atts],
+                                                   self.contract.covers_path, None))
+            return d
         if spec.kind == "delete":
             return self._eval_sink(tool, args, spec, "path", [("path", str(args.get("path", "")))],
                                    self.contract.covers_path, "delete")
@@ -191,6 +280,15 @@ class Firewall:
         return Decision(Verdict.ALLOW, tool, args, "user_named",
                         [f"{param} named by the user in the current request"], prov, spec.reversible)
 
+    @staticmethod
+    def _worst(a: Decision, b: Decision) -> Decision:
+        rank = {Verdict.ALLOW: 0, Verdict.STAGE: 0, Verdict.PENDING: 1, Verdict.BLOCK: 2, Verdict.KILL: 3}
+        hi, lo = (a, b) if rank[a.verdict] >= rank[b.verdict] else (b, a)
+        overridable = all(x.overridable for x in (a, b) if x.verdict == Verdict.BLOCK)
+        reasons = hi.reasons + [r for r in lo.reasons if lo.verdict != Verdict.ALLOW and r not in hi.reasons]
+        return Decision(hi.verdict, hi.tool, hi.args, hi.rule, reasons, a.provenance + b.provenance,
+                        hi.reversible, overridable=overridable)
+
     def _param_provenance(self, param: str, kind: str, v, extra: list[TrustedValue] | None = None):
         """Label (decides) + ledger evidence (explains) for one control value."""
         lab = self.taint.label_value(param, v, extra)
@@ -230,7 +328,8 @@ class Firewall:
 
         if d.verdict in (Verdict.PENDING, Verdict.BLOCK) and (d.verdict == Verdict.PENDING or d.overridable):
             pa = self.approvals.create(self.session_id, tool, args, d.verdict.value, d.reasons,
-                                       d.provenance, d.reversible)
+                                       d.provenance, d.reversible,
+                                       extra={"labels": d.labels, "leaks": d.leaks, "rule": d.rule})
             d.pending_id = pa.id
             self.emit("decision", decision=d.to_dict())
             self.emit("approval_required", action=pa.to_dict(include_signature=True))

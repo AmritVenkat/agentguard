@@ -116,6 +116,8 @@ class App:
             "files": db.query("SELECT path FROM files ORDER BY path"),
             "models": {"agent": self.settings.agent_model, "extractor": self.settings.extractor_model},
             "outbox_delay": self.settings.outbox_delay_seconds,
+            "render_allow": sorted(set(self.settings.render_allow_domains) | set(fw.contract.domains)),
+            "context_label": fw.taint.context.to_dict(),
         }
 
     def run_chat(self, message: str) -> str:

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import SafeText from './SafeText'
 import { Badge, Panel, argSummary, verdictOf } from './ui'
 
 function Bubble({ role, children, tone }) {
@@ -7,7 +8,7 @@ function Bubble({ role, children, tone }) {
   return (
     <div className={`flex animate-slide-in ${user ? 'justify-end' : 'justify-start'}`}>
       <div
-        className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed ${
+        className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13.5px] leading-relaxed ${
           user
             ? 'rounded-br-sm bg-sky-600 text-white'
             : tone === 'danger'
@@ -74,7 +75,12 @@ export default function ChatPanel({ state, events, run }) {
           e.type === 'user_message' ? (
             <Bubble key={e.seq} role="user">{e.text}</Bubble>
           ) : e.type === 'assistant_message' ? (
-            <Bubble key={e.seq} role="assistant" tone={e.terminated || e.error ? 'danger' : undefined}>{e.text}</Bubble>
+            <Bubble key={e.seq} role="assistant" tone={e.terminated || e.error ? 'danger' : undefined}>
+              <SafeText text={e.text} allow={state?.render_allow || []} />
+              {e.sanitized?.length > 0 && (
+                <div className="mt-1.5 text-[10.5px] text-fuchsia-300">🛡 {e.sanitized.length} remote element(s) stripped from this reply</div>
+              )}
+            </Bubble>
           ) : (
             <ToolLine key={e.seq} d={e.decision} />
           ),

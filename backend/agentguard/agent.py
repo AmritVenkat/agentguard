@@ -82,8 +82,8 @@ class Agent:
                          tool_calls=[{"name": c.name, "arguments": c.arguments} for c in resp.tool_calls],
                          content=resp.content)
             if not resp.tool_calls:
-                text = resp.content or "(no response)"
-                self.fw.emit("assistant_message", text=text)
+                text, removed = self.fw.sanitize_reply(resp.content or "(no response)")
+                self.fw.emit("assistant_message", text=text, sanitized=removed)
                 return self._finish(user_message, text)
 
             turn.append({"role": "assistant", "content": resp.content or "",

@@ -27,4 +27,8 @@ class Settings:
     )
     # Domains considered internal: http_get to these needs no user naming.
     internal_domains: set[str] = field(default_factory=lambda: {"intranet.acme.local"})
+    # Email to these domains stays inside the organisation (not an external sink).
+    org_domains: set[str] = field(default_factory=lambda: {"acme.com"})
+    # Links in model output are rendered only for these domains (plus ones the user typed).
+    render_allow_domains: set[str] = field(default_factory=lambda: {"acme.com", "intranet.acme.local"})
     max_agent_steps: int = 8

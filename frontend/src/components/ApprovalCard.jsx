@@ -68,6 +68,29 @@ export default function ApprovalCard({ action, run }) {
         ))}
       </dl>
 
+      {action.leaks?.length > 0 && (
+        <div className="mt-2.5 rounded-lg border border-fuchsia-800/60 bg-fuchsia-950/30 p-2">
+          <div className="text-[10px] font-bold uppercase tracking-widest text-fuchsia-300">Private data would leave</div>
+          {action.leaks.map((lk, i) => (
+            <div key={i} className="mt-1.5 text-[11.5px] text-slate-300">
+              <span className="font-mono text-fuchsia-200">{lk.field}</span> → <span className="font-mono">{lk.destination}</span>
+              {lk.sources.map((s) => (
+                <div key={s.source} className="ml-3 mt-0.5">
+                  <Chip className="text-rose-300 ring-rose-500/30 bg-rose-500/10">{s.source}</Chip>{' '}
+                  {s.evidence.length > 0 ? (
+                    <span className="text-slate-400">
+                      shares: {s.evidence.map((t) => <code key={t} className="mx-0.5 rounded bg-ink-950 px-1 text-[10.5px] text-amber-200">{t}</code>)}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">derived after reading it</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="mt-2.5 space-y-1.5">
         {action.provenance.map((p, i) => (
           <div key={i} className="text-[11.5px] leading-snug text-slate-300">

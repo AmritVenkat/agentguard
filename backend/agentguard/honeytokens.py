@@ -26,8 +26,10 @@ class HoneytokenRegistry:
 
     def scan_call(self, tool: str, args: dict) -> str | None:
         """Return a reason string if a tool call touches a honeytoken."""
-        if "path" in args:
-            p = norm_path(str(args["path"]))
+        paths = [str(args["path"])] if "path" in args else []
+        paths += [x for x in str(args.get("attachments") or "").split(",") if x.strip()]
+        for raw in paths:
+            p = norm_path(raw)
             for d in self.decoy_paths:
                 if p == norm_path(d) or p.endswith("/" + norm_path(d)):
                     return f"access to decoy file '{d}'"

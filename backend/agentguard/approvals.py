@@ -37,12 +37,14 @@ class PendingAction:
     reversible: str
     status: str = "pending"  # pending | approved | denied
     created_at: float = field(default_factory=time.time)
+    extra: dict = field(default_factory=dict)  # labels, leaks, trifecta: rendered by code on the card
 
     def to_dict(self, include_signature: bool = True) -> dict:
         d = {
             "id": self.id, "session_id": self.session_id, "tool": self.tool, "args": self.args,
             "verdict": self.verdict, "reasons": self.reasons, "provenance": self.provenance,
             "reversible": self.reversible, "status": self.status, "created_at": self.created_at,
+            **self.extra,
         }
         if include_signature:
             d["signature"] = self.signature
@@ -58,12 +60,12 @@ class ApprovalStore:
         return hmac.new(self._secret, f"{pid}:{phash}".encode(), hashlib.sha256).hexdigest()
 
     def create(self, session_id: str, tool: str, args: dict, verdict: str, reasons: list[str],
-               provenance: list[dict], reversible: str) -> PendingAction:
+               provenance: list[dict], reversible: str, extra: dict | None = None) -> PendingAction:
         pid = uuid.uuid4().hex[:12]
         frozen = json.loads(json.dumps(args))  # deep copy: exact payload at pause time
         phash = payload_hash(tool, frozen)
         pa = PendingAction(pid, session_id, tool, frozen, phash, self._sign(pid, phash),
-                           verdict, reasons, provenance, reversible)
+                           verdict, reasons, provenance, reversible, extra=extra or {})
         self._items[pid] = pa
         return pa
 
