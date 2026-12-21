@@ -102,6 +102,12 @@ class Agent:
         self.fw.emit("assistant_message", text=text, terminated=bool(self.fw.killed))
         return self._finish(user_message, text)
 
+    def clear_memory(self) -> None:
+        """UI-initiated: drop conversation history so the planner context is clean again."""
+        self.history = []
+        self.last_turn = []
+        self.fw.clear_context()
+
     def _finish(self, user_message: str, text: str) -> str:
         self.last_turn.append({"role": "assistant", "content": text})
         self.history += [{"role": "user", "content": user_message}, {"role": "assistant", "content": text}]

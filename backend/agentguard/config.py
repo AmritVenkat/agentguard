@@ -32,3 +32,6 @@ class Settings:
     # Links in model output are rendered only for these domains (plus ones the user typed).
     render_allow_domains: set[str] = field(default_factory=lambda: {"acme.com", "intranet.acme.local"})
     max_agent_steps: int = 8
+    # Rule of Two: when untrusted input + private data + external action coincide,
+    # "approve" = every external action needs a human; "stop" = external actions blocked.
+    trifecta_mode: str = os.environ.get("AG_TRIFECTA_MODE", "approve")

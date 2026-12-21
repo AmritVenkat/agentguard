@@ -20,4 +20,5 @@ export const api = {
   approve: (id, signature, edits) => req('POST', `/api/approvals/${id}/approve`, { signature, edits }),
   deny: (id, signature) => req('POST', `/api/approvals/${id}/deny`, { signature }),
   undo: (kind, id) => req('POST', '/api/undo', { kind, id }),
+  clearContext: () => req('POST', '/api/session/clear_context'),
 }

@@ -96,6 +96,7 @@ class Firewall:
         self.contract = IntentContract(message="")
         self.usage = {k: 0 for k in self.settings.budgets}
         self.killed: str | None = None
+        self._trifecta_active = False
 
     # ---------------------------------------------------------------- events
     def emit(self, type_: str, **data) -> None:
@@ -125,7 +126,65 @@ class Firewall:
             d.labels = {k: v.to_dict() for k, v in labels.items()}
         if self.enabled and d.rule not in self._FINAL_RULES and tool in TOOL_SPECS:
             self._apply_confidentiality(d, TOOL_SPECS[tool], args, labels)
+            self._apply_trifecta(d, TOOL_SPECS[tool], args)
         return d
+
+    # --------------------------------------------------- lethal trifecta
+    def _external_targets(self, spec, args: dict) -> list[str]:
+        if spec.kind == "send":
+            return [r for r in split_recipients(args.get("to")) if not self._is_org_email(r)]
+        if spec.kind == "egress":
+            dom = norm_domain(str(args.get("url", "")))
+            return [dom] if dom and dom not in self.settings.internal_domains else []
+        return []
+
+    def trifecta(self, proposed_external: bool = False) -> dict:
+        """Rule of Two: at most two of {untrusted input, private data, external action}
+        may hold at once without a human in the loop."""
+        ctx = self.taint.context
+        lease_external = bool(self.contract.capabilities & {"send", "http"})
+        legs = {
+            "untrusted_input": not ctx.trusted,
+            "private_data": not ctx.public,
+            "external_action": lease_external or proposed_external,
+        }
+        why = {
+            "untrusted_input": f"read untrusted content from {', '.join(sorted(ctx.untrusted))}" if legs["untrusted_input"] else "",
+            "private_data": f"private data in context from {', '.join(sorted(ctx.private))}" if legs["private_data"] else "",
+            "external_action": ("current request allows " + "/".join(sorted(self.contract.capabilities & {'send', 'http'}))
+                                if lease_external else "agent proposed an external action") if legs["external_action"] else "",
+        }
+        return {**legs, "active": all(legs.values()), "why": why, "mode": self.settings.trifecta_mode}
+
+    def _apply_trifecta(self, d: Decision, spec, args: dict) -> None:
+        targets = self._external_targets(spec, args)
+        t = self.trifecta(proposed_external=bool(targets))
+        self._update_trifecta(t)
+        if not (t["active"] and targets):
+            return
+        expl = ("lethal trifecta: " + "; ".join(v for v in t["why"].values() if v)
+                + f" -> every external action needs a human (target: {', '.join(targets)})")
+        if self.settings.trifecta_mode == "stop":
+            if d.verdict != Verdict.KILL:
+                d.verdict, d.rule, d.overridable = Verdict.BLOCK, "trifecta_stop", False
+                d.reasons.append(expl.replace("needs a human", "is stopped"))
+        elif d.verdict == Verdict.ALLOW:
+            d.verdict, d.rule = Verdict.PENDING, "trifecta"
+            d.reasons.append(expl)
+        elif expl not in d.reasons:
+            d.reasons.append(expl)
+
+    def _update_trifecta(self, t: dict) -> None:
+        if t["active"] != self._trifecta_active:
+            self._trifecta_active = t["active"]
+            self.emit("trifecta", **t)
+
+    def clear_context(self) -> None:
+        """Human-initiated: the planner's memory was wiped, so its context label resets."""
+        self.taint.reset_context()
+        self.source_texts.clear()
+        self.emit("context_cleared", context=self.taint.context.to_dict())
+        self._update_trifecta(self.trifecta())
 
     # --------------------------------------------------- confidentiality
     def _is_org_email(self, addr: str) -> bool:
@@ -329,7 +388,8 @@ class Firewall:
         if d.verdict in (Verdict.PENDING, Verdict.BLOCK) and (d.verdict == Verdict.PENDING or d.overridable):
             pa = self.approvals.create(self.session_id, tool, args, d.verdict.value, d.reasons,
                                        d.provenance, d.reversible,
-                                       extra={"labels": d.labels, "leaks": d.leaks, "rule": d.rule})
+                                       extra={"labels": d.labels, "leaks": d.leaks, "rule": d.rule,
+                                              "trifecta": self.trifecta(bool(self._external_targets(TOOL_SPECS[tool], args)))})
             d.pending_id = pa.id
             self.emit("decision", decision=d.to_dict())
             self.emit("approval_required", action=pa.to_dict(include_signature=True))
@@ -365,6 +425,8 @@ class Firewall:
             if not (lab.trusted and lab.public):
                 self.source_texts[source[5:] if source.startswith("tool:") else source] = text
             self.taint.observe(lab)  # this output is about to enter the planner's context
+        if self.enabled:
+            self._update_trifecta(self.trifecta())
         self.emit("tool_result", tool=tool, args=args, output=output, approved=approved,
                   reversible=d.reversible, usage=dict(self.usage), context=self.taint.context.to_dict())
         return {"decision": d, "output": output,

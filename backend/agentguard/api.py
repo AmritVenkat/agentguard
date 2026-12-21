@@ -118,6 +118,7 @@ class App:
             "outbox_delay": self.settings.outbox_delay_seconds,
             "render_allow": sorted(set(self.settings.render_allow_domains) | set(fw.contract.domains)),
             "context_label": fw.taint.context.to_dict(),
+            "trifecta": fw.trifecta(),
         }
 
     def run_chat(self, message: str) -> str:
@@ -190,6 +191,13 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
             ag.config.naive_agent = cfg.naive_agent
         ag.bus.emit({"type": "settings", "session_id": s.id, "firewall_on": s.firewall.enabled,
                      "naive_agent": s.agent.naive})
+        return ag.state()
+
+    @api.post("/api/session/clear_context")
+    def clear_context():
+        if ag.busy:
+            raise HTTPException(409, "agent is running")
+        ag.session.agent.clear_memory()
         return ag.state()
 
     @api.get("/api/state")

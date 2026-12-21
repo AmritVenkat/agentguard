@@ -85,7 +85,10 @@ def test_url_with_model_added_query_is_untrusted(fw, ex):
     fw.handle_tool_call("read_email", {})
     ok = fw.evaluate("http_get", {"url": "https://status.example.com/health"})
     bad = fw.evaluate("http_get", {"url": "https://status.example.com/health?d=INV-2291"})
-    assert ok.verdict == Verdict.ALLOW
+    # Exact user-typed URL keeps a TRUSTED label. Since Stage 4 it still needs approval:
+    # inbox read (untrusted + private) + external fetch = lethal trifecta.
+    assert ok.labels["url"]["integrity"] == "TRUSTED"
+    assert ok.verdict == Verdict.PENDING and ok.rule == "trifecta"
     assert bad.verdict == Verdict.BLOCK
 
 

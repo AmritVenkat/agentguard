@@ -1,6 +1,6 @@
 import ChatPanel from './components/ChatPanel'
 import FirewallFeed from './components/FirewallFeed'
-import { Approvals, Budgets, Contract, StagedActions } from './components/SidePanels'
+import { Approvals, Budgets, Contract, StagedActions, Trifecta } from './components/SidePanels'
 import TopBar from './components/TopBar'
 import { api } from './api'
 import { useAgentGuard } from './useAgentGuard'
@@ -54,6 +54,7 @@ export default function App() {
         </div>
         <aside className="scroll-thin flex min-h-0 flex-col gap-3 overflow-y-auto">
           <Approvals state={state} run={run} />
+          <Trifecta state={state} run={run} />
           <StagedActions state={state} run={run} />
           <Contract state={state} />
           <Budgets state={state} />
