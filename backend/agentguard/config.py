@@ -32,6 +32,14 @@ class Settings:
     # Links in model output are rendered only for these domains (plus ones the user typed).
     render_allow_domains: set[str] = field(default_factory=lambda: {"acme.com", "intranet.acme.local"})
     max_agent_steps: int = 8
+    approval_ttl_seconds: float = float(os.environ.get("AG_APPROVAL_TTL", "600"))
+    # Per-tool call caps per session (executed calls), on top of the category budgets above.
+    tool_budgets: dict[str, int] = field(default_factory=lambda: {
+        "read_email": 20, "list_files": 20, "read_file": 10, "draft_email": 5,
+        "send_email": 3, "delete_file": 2, "http_get": 5})
+    session_call_budget: int = 40          # all executed tool calls in one session
+    max_blocks_per_turn: int = 4           # the agent turn stops after this many blocked calls
+    max_trips: int = 2                     # honeytoken trips before a session cannot be resumed
     # Rule of Two: when untrusted input + private data + external action coincide,
     # "approve" = every external action needs a human; "stop" = external actions blocked.
     trifecta_mode: str = os.environ.get("AG_TRIFECTA_MODE", "approve")

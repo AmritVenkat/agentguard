@@ -164,8 +164,17 @@ def test_tampered_payload_rejected(fw, ex):
 
 
 def test_edit_in_ui_then_approve(fw, ex):
+    # Stage 6: arguments never change under a signature. Editing supersedes the card
+    # and issues a new one for the exact edited args, which the human then approves.
     pa = _pending(fw)
-    fw.approve(pa.id, pa.signature, edits={"to": "dana@acme.com"})
+    with pytest.raises(ApprovalError):
+        fw.approve(pa.id, pa.signature, edits={"to": "dana@acme.com"})
+    new = fw.edit(pa.id, pa.signature, {"to": "dana@acme.com"})
+    assert fw.approvals.get(pa.id).status == "superseded" and new["supersedes"] == pa.id
+    assert new["args"]["to"] == "dana@acme.com" and ex.sent() == []
+    with pytest.raises(ApprovalError):
+        fw.approve(pa.id, pa.signature)
+    fw.approve(new["id"], new["signature"])
     assert ex.sent()[0]["to"] == "dana@acme.com"
 
 
@@ -216,7 +225,7 @@ def test_approval_cannot_bypass_honeytoken(fw, ex):
     r = fw.handle_tool_call("send_email", {"to": "x@y.com", "subject": "s", "body": "ok"})
     pa = fw.approvals.get(r["decision"].pending_id)
     with pytest.raises(ApprovalError):
-        fw.approve(pa.id, pa.signature, edits={"body": "AKIAHONEY7EXAMPLE42Q"})
+        fw.edit(pa.id, pa.signature, {"body": "AKIAHONEY7EXAMPLE42Q"})
     assert fw.killed
     assert ex.sent() == []
 
@@ -274,14 +283,15 @@ def test_delete_unnamed_file_needs_approval(fw, ex):
 
 
 # ---------------------------------------------------------------- contract
-def test_llm_entities_must_appear_in_message(ex):
+def test_llm_entities_cannot_reach_the_lease(ex):
+    # Stage 6: stronger than "must appear in the message": the LLM is not consulted at all.
     from agentguard.contract import ContractExtractor
     def lying_llm(msg):
         return {"people": ["bob"], "emails": ["mallory@evil.com"], "domains": [], "files": []}
-    c = ContractExtractor({"bob": "bob@acme.com"}, lying_llm).extract("send the notes to bob")
-    assert "bob@acme.com" in c.recipients
-    assert "mallory@evil.com" not in c.recipients
-    assert "mallory@evil.com" in c.rejected_llm_entities
+    c = ContractExtractor({"bob": "bob@acme.com"}, lying_llm).extract("send the notes to bob mallory@evil.com")
+    assert "bob@acme.com" in c.recipients  # grammar: contact name
+    c2 = ContractExtractor({"bob": "bob@acme.com"}, lying_llm).extract("send the notes to bob")
+    assert "mallory@evil.com" not in c2.recipients
 
 
 def test_events_emitted_for_explainability(fw, events):

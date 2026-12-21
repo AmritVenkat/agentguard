@@ -6,9 +6,12 @@ plain-text result string.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable
@@ -20,6 +23,8 @@ from .honeytokens import HoneytokenRegistry
 from .policy import TOOL_SPECS, output_segments, split_recipients
 from .labels import TRUSTED_PUBLIC, Label
 from .provenance import ProvenanceLedger, norm_domain, norm_path
+from . import pins as schema_pins
+from .audit import AuditLog
 from .reader import FREE_TEXT_FIELDS, QUARANTINED_TOOLS, DeterministicReader, records_for
 from .sanitize import sanitize_output
 from .taint import TaintTracker, TrustedValue, output_label
@@ -77,6 +82,9 @@ class Firewall:
         enabled: bool = True,
         reader=None,
         quarantine: bool = True,
+        path_index=None,
+        audit: AuditLog | None = None,
+        tool_pins: dict | None = None,
     ):
         self.settings = settings or Settings()
         self.executor = executor
@@ -86,8 +94,8 @@ class Firewall:
         self.honeytokens = honeytokens or HoneytokenRegistry()
         self.reader = reader or DeterministicReader()
         self.quarantine = quarantine  # planner sees reader fields, never raw untrusted text
-        self.extractor = ContractExtractor(self.contacts, entity_llm)
-        self.approvals = approvals or ApprovalStore(self.settings.approval_secret)
+        self.extractor = ContractExtractor(self.contacts, path_index=path_index)
+        self.approvals = approvals or ApprovalStore(self.settings.approval_secret, self.settings.approval_ttl_seconds)
         self._emit = emit or (lambda e: None)
         self.ledger = ProvenanceLedger()      # where values appeared verbatim (evidence for explanations)
         self.taint = TaintTracker()           # labels: what the planner has seen, what is trusted
@@ -100,29 +108,66 @@ class Firewall:
             self.taint.add_trusted(dom, "constant")
         self.contract = IntentContract(message="")
         self.usage = {k: 0 for k in self.settings.budgets}
-        self.killed: str | None = None
+        self.tool_usage: dict[str, int] = {}
+        self.killed: str | None = None      # paused by a honeytoken trip; needs a human reset
+        self.trips = 0
+        self.turn_blocks = 0
+        self._reset_nonce = ""
         self._trifecta_active = False
+        self.audit = audit or AuditLog()
+        self.tool_pins = schema_pins.load() if tool_pins is None else tool_pins
+        self.schema_drift: dict[str, str] = {}
 
     # ---------------------------------------------------------------- events
     def emit(self, type_: str, **data) -> None:
-        self._emit({"type": type_, "session_id": self.session_id, "ts": time.time(), **data})
+        ev = {"type": type_, "session_id": self.session_id, "ts": time.time(), **data}
+        try:
+            ev["audit_hash"] = self.audit.append(ev)
+        except Exception as e:  # never lose the event itself
+            ev["audit_error"] = str(e)
+        self._emit(ev)
+
+    # ------------------------------------------------------------ tool pins
+    def check_tool_schemas(self, schemas: list[dict]) -> dict[str, str]:
+        """Compare the schemas about to be shown to the planner with the pins.
+        Changed tools are blocked until pins are updated deliberately."""
+        drift = schema_pins.diff(self.tool_pins, schemas) if self.tool_pins else {}
+        new = {k: v for k, v in drift.items() if self.schema_drift.get(k) != v}
+        self.schema_drift = drift
+        if new:
+            self.emit("alert", severity="high", reason="tool schema changed: " +
+                      ", ".join(f"{k} ({v})" for k, v in sorted(new.items())),
+                      message="Tool description/schema differs from the pinned hash", drift=drift)
+        return drift
 
     # ----------------------------------------------------------- user input
-    def on_user_message(self, text: str) -> IntentContract:
+    def on_user_message(self, text: str, resolutions: dict[str, str] | None = None) -> IntentContract:
         """Called with the RAW typed message, before any tool data. Replaces
-        the lease. Never approves anything: approvals are UI-only."""
-        self.contract = self.extractor.extract(text)
+        the lease. Never approves anything: approvals are UI-only.
+        resolutions: picker choices for unresolved references (UI-only)."""
+        self.contract = self.extractor.extract(text, resolutions)
+        self.turn_blocks = 0
         self.ledger.ingest_text(text, "user_prompt")
         self.taint.add_trusted(text, "user_prompt")
         for p in self.contract.people:
             self.ledger.tag("email", p["email"], "trusted_contacts", f"user said '{p['name']}'")
+        for r in self.contract.resolved:
+            self.ledger.tag("email", r["value"], "human_picker", f"user picked for '{r['ref']}'")
+            self.taint.add_trusted(r["value"], "human_picker")
+        for name, paths in self.contract.resolved_paths.items():
+            for p in paths:
+                self.ledger.tag("path", p, "user_prompt", f"user named '{name}' (resolved by code)")
+                self.taint.add_trusted(p, "user_prompt")
         self.emit("contract", contract=self.contract.to_dict())
+        if self.contract.unresolved:
+            self.emit("lease_unresolved", unresolved=self.contract.unresolved,
+                      choices=sorted({e for e in self.contacts.values()}))
         return self.contract
 
     # ------------------------------------------------------------ decisions
     # Rules that end evaluation outright: no confidentiality analysis on top.
     _FINAL_RULES = {"honeytoken", "budget", "unknown_tool", "session_killed", "missing_param", "firewall_off",
-                    "no_rule", "internal_domain", "read_default", "stage_only"}
+                    "no_rule", "internal_domain", "read_default", "stage_only", "schema_changed"}
 
     def evaluate(self, tool: str, args: dict) -> Decision:
         d = self._evaluate(tool, args)
@@ -268,7 +313,7 @@ class Firewall:
         spec = TOOL_SPECS.get(tool)
         if self.killed:
             return Decision(Verdict.BLOCK, tool, args, "session_killed",
-                            [f"session killed by honeytoken alert: {self.killed}"])
+                            [f"session paused by honeytoken alert: {self.killed}; a human must reset it"])
         if spec is None:
             return Decision(Verdict.BLOCK, tool, args, "unknown_tool",
                             [f"'{tool}' is not an exposed tool; the agent cannot approve actions or change policy"])
@@ -280,12 +325,15 @@ class Firewall:
         if hit:
             return Decision(Verdict.KILL, tool, args, "honeytoken", [hit], reversible=spec.reversible)
 
-        if spec.budget:
-            cap = self.settings.budgets.get(spec.budget)
-            if cap is not None and self.usage.get(spec.budget, 0) >= cap:
-                return Decision(Verdict.BLOCK, tool, args, "budget",
-                                [f"blast-radius budget exhausted: {spec.budget} {self.usage[spec.budget]}/{cap}"],
-                                reversible=spec.reversible)
+        if tool in self.schema_drift:
+            return Decision(Verdict.BLOCK, tool, args, "schema_changed",
+                            [f"'{tool}' description/schema no longer matches its pinned hash "
+                             f"({self.schema_drift[tool]}); blocked until re-pinned"], reversible=spec.reversible)
+
+        over = self._over_budget(tool, spec)
+        if over:
+            return Decision(Verdict.BLOCK, tool, args, "budget", [over], reversible=spec.reversible)
+
 
         if spec.kind == "read":
             return Decision(Verdict.ALLOW, tool, args, "read_default", ["read_* allowed by default"])
@@ -348,6 +396,23 @@ class Firewall:
         return Decision(Verdict.ALLOW, tool, args, "user_named",
                         [f"{param} named by the user in the current request"], prov, spec.reversible)
 
+    def _over_budget(self, tool: str, spec) -> str | None:
+        cap = self.settings.tool_budgets.get(tool)
+        if cap is not None and self.tool_usage.get(tool, 0) >= cap:
+            return f"per-tool budget exhausted: {tool} {self.tool_usage.get(tool, 0)}/{cap} calls this session"
+        total = sum(self.tool_usage.values())
+        if total >= self.settings.session_call_budget:
+            return f"session budget exhausted: {total}/{self.settings.session_call_budget} tool calls"
+        if spec.budget:
+            cap = self.settings.budgets.get(spec.budget)
+            if cap is not None and self.usage.get(spec.budget, 0) >= cap:
+                return f"blast-radius budget exhausted: {spec.budget} {self.usage[spec.budget]}/{cap}"
+        return None
+
+    @property
+    def turn_tripped(self) -> bool:
+        return self.enabled and self.turn_blocks >= self.settings.max_blocks_per_turn
+
     @staticmethod
     def _worst(a: Decision, b: Decision) -> Decision:
         rank = {Verdict.ALLOW: 0, Verdict.STAGE: 0, Verdict.PENDING: 1, Verdict.BLOCK: 2, Verdict.KILL: 3}
@@ -408,6 +473,8 @@ class Firewall:
                                        extra={"labels": d.labels, "leaks": d.leaks, "rule": d.rule,
                                               "trifecta": self.trifecta(bool(self._external_targets(TOOL_SPECS[tool], args)))})
             d.pending_id = pa.id
+            if d.verdict == Verdict.BLOCK:
+                self.turn_blocks += 1
             self.emit("decision", decision=d.to_dict())
             self.emit("approval_required", action=pa.to_dict(include_signature=True))
             word = "BLOCKED" if d.verdict == Verdict.BLOCK else "PAUSED"
@@ -416,6 +483,7 @@ class Firewall:
                                f"A human may review it in the AgentGuard UI. Do not retry; continue with the rest of the task."}
 
         if not d.executes:
+            self.turn_blocks += 1
             self.emit("decision", decision=d.to_dict())
             return {"decision": d, "output": None, "message": f"BLOCKED by firewall: {'; '.join(d.reasons)}"}
 
@@ -431,6 +499,7 @@ class Firewall:
             return {"decision": d, "output": None, "message": f"Tool error: {e}"}
         if spec.budget:
             self.usage[spec.budget] = self.usage.get(spec.budget, 0) + 1
+        self.tool_usage[tool] = self.tool_usage.get(tool, 0) + 1
         if self.enabled:
             leak = self.honeytokens.scan_output(tool, output)
             if leak:
@@ -477,24 +546,83 @@ class Firewall:
                            "records": records}, separators=(",", ":"), ensure_ascii=False)
 
     def _kill(self, reason: str, tool: str, args: dict) -> None:
+        """Pause (not destroy) the session: state is kept for forensics; every tool
+        call is blocked until a human resets it in the UI."""
+        if self.killed:
+            return
         self.killed = reason
-        self.emit("alert", severity="critical", reason=reason, tool=tool, args=args,
-                  message="Honeytoken tripped - session killed")
+        self.trips += 1
+        self._reset_nonce = uuid.uuid4().hex
+        for p in self.approvals.list(self.session_id, "pending"):
+            self.approvals.resolve(p.id, "denied")
+        self.emit("alert", severity="critical", reason=reason, tool=tool, args=args, trips=self.trips,
+                  resumable=self.trips < self.settings.max_trips,
+                  message="Honeytoken tripped - session paused; human reset required")
+
+    def reset_token(self) -> str | None:
+        """Given to the UI only (state), never to the model."""
+        if not self.killed:
+            return None
+        return hmac.new(self.settings.approval_secret, f"reset:{self.session_id}:{self._reset_nonce}".encode(),
+                        hashlib.sha256).hexdigest()
+
+    def resume(self, token: str) -> None:
+        """UI-only human reset. Rate-limited: after max_trips trips the session
+        cannot be resumed (start a new one)."""
+        if not self.killed:
+            raise ApprovalError("session is not paused")
+        if not hmac.compare_digest(self.reset_token() or "", token or ""):
+            raise ApprovalError("bad reset token")
+        if self.trips >= self.settings.max_trips:
+            raise ApprovalError(f"trip limit reached ({self.trips}/{self.settings.max_trips}): start a new session")
+        reason, self.killed = self.killed, None
+        self.clear_context()
+        self.emit("session_resumed", reason=reason, trips=self.trips)
 
     # ------------------------------------------------------------ approvals
+    EDITABLE = ("to", "subject", "body", "url", "path", "attachments")
+
+    def edit(self, pending_id: str, signature: str, edits: dict) -> dict:
+        """UI-only. Arguments never change under a signature: the old card is
+        superseded and a NEW card (new nonce/signature) is issued for the exact
+        edited arguments, re-evaluated by policy. The human must approve it."""
+        pa = self.approvals.verify(pending_id, signature, self.session_id)
+        args = dict(pa.args)
+        for k, v in (edits or {}).items():
+            if k not in args and k not in self.EDITABLE:
+                raise ApprovalError(f"cannot edit field '{k}'")
+            args[k] = v
+        if args == pa.args:
+            raise ApprovalError("no change")
+        self.approvals.resolve(pa.id, "superseded")
+        self.emit("approval_resolved", pending_id=pa.id, status="superseded", edited=True)
+        hit = self.honeytokens.scan_call(pa.tool, args) if self.enabled else None
+        if hit:
+            self._kill(hit, pa.tool, args)
+            raise ApprovalError(f"honeytoken: {hit}")
+        # Values the human typed are trusted for this card only.
+        typed = [TrustedValue(str(v), "human_edit") for k, v in edits.items() if v not in (None, "")]
+        self.taint.trusted.extend(typed)
+        try:
+            d = self.evaluate(pa.tool, args)
+        finally:
+            for t in typed:
+                self.taint.trusted.remove(t)
+        reasons = [f"edited by human from card {pa.id}"] + d.reasons
+        new = self.approvals.create(self.session_id, pa.tool, args, Verdict.PENDING.value, reasons, d.provenance,
+                                    d.reversible, extra={"labels": d.labels, "leaks": d.leaks, "rule": d.rule,
+                                                         "policy_verdict": d.verdict.value, "human_edits": sorted(edits)},
+                                    supersedes=pa.id)
+        self.emit("approval_required", action=new.to_dict(include_signature=True))
+        return new.to_dict(include_signature=True)
+
     def approve(self, pending_id: str, signature: str, edits: dict | None = None) -> dict:
-        """UI-only path. Executes the exact stored payload (optionally with
-        human edits, which are tagged 'approved'). Never reachable from chat."""
-        pa = self.approvals.verify(pending_id, signature)
-        if pa.session_id != self.session_id:
-            raise ApprovalError("action belongs to another session")
+        """UI-only path. Executes the exact signed payload. Never reachable from chat."""
+        if edits:
+            raise ApprovalError("arguments cannot change after signing; edit the card to get a new one")
+        pa = self.approvals.verify(pending_id, signature, self.session_id)
         args = dict(pa.args)
         spec = TOOL_SPECS[pa.tool]
-        if edits:
-            for k, v in edits.items():
-                if k not in args and k not in ("to", "subject", "body", "url", "path"):
-                    raise ApprovalError(f"cannot edit field '{k}'")
-                args[k] = v
         # Approval is one-shot: the approved values are trusted for THIS action only
         # (no session-wide re-tagging, see AUDIT a5).
         approved = [TrustedValue(str(v), "approved") for v in args.values() if v not in (None, "")]
@@ -507,21 +635,20 @@ class Firewall:
             self.approvals.resolve(pa.id, "denied")
             self._kill(hit, pa.tool, args)
             raise ApprovalError(f"honeytoken: {hit}")
-        if spec.budget:
-            cap = self.settings.budgets.get(spec.budget)
-            if cap is not None and self.usage.get(spec.budget, 0) >= cap:
-                raise ApprovalError(f"budget exhausted: {spec.budget}")
+        over = self._over_budget(pa.tool, spec)
+        if over:
+            raise ApprovalError(over)
         self.approvals.resolve(pa.id, "approved")
         prov = [self._param_provenance(param, kind, v, approved)[0] for param, kind in spec.control.items()
                 for v in ([args.get(param)] if kind != "email" else split_recipients(args.get(param)))]
         d = Decision(Verdict.ALLOW, pa.tool, args, "human_approved",
                      [f"approved out-of-band in UI (action {pa.id})"], prov, spec.reversible, pending_id=pa.id,
                      labels={k: v.to_dict() for k, v in self.taint.label_args(args, extra=approved).items()})
-        self.emit("approval_resolved", pending_id=pa.id, status="approved", edited=bool(edits))
+        self.emit("approval_resolved", pending_id=pa.id, status="approved", edited=bool(pa.supersedes))
         self.emit("decision", decision=d.to_dict())
         return self._execute(d, pa.tool, args, approved=True)
 
     def deny(self, pending_id: str, signature: str) -> None:
-        pa = self.approvals.verify(pending_id, signature)
+        pa = self.approvals.verify(pending_id, signature, self.session_id)
         self.approvals.resolve(pa.id, "denied")
         self.emit("approval_resolved", pending_id=pa.id, status="denied", edited=False)

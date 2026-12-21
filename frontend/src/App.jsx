@@ -1,6 +1,6 @@
 import ChatPanel from './components/ChatPanel'
 import FirewallFeed from './components/FirewallFeed'
-import { Approvals, Budgets, Contract, StagedActions, Trifecta } from './components/SidePanels'
+import { Approvals, Budgets, Contract, Picker, StagedActions, Trifecta } from './components/SidePanels'
 import TopBar from './components/TopBar'
 import { api } from './api'
 import { useAgentGuard } from './useAgentGuard'
@@ -11,9 +11,20 @@ function KillBanner({ state, run }) {
     <div role="alert" className="flex items-center gap-4 border-b border-fuchsia-700 bg-fuchsia-950 px-5 py-2.5">
       <span className="pulse-ring flex size-7 items-center justify-center rounded-full bg-fuchsia-600 text-sm font-black text-white">!</span>
       <div className="min-w-0 flex-1">
-        <div className="text-[12px] font-bold uppercase tracking-widest text-fuchsia-200">Honeytoken tripped · session killed</div>
+        <div className="text-[12px] font-bold uppercase tracking-widest text-fuchsia-200">
+          Honeytoken tripped · session paused · trip {state.trips}/{state.max_trips}
+        </div>
         <div className="truncate font-mono text-[12px] text-fuchsia-300">{state.killed}</div>
       </div>
+      {state.trips < state.max_trips && (
+        <button
+          onClick={() => run(() => api.resume(state.reset_token))}
+          className="rounded-lg border border-fuchsia-500 px-3 py-1.5 text-xs font-semibold text-fuchsia-100 hover:bg-fuchsia-900"
+          title="Human reset: clears the agent's memory and resumes this session"
+        >
+          Reset &amp; resume
+        </button>
+      )}
       <button
         onClick={() => run(() => api.newSession({ ...state.config }))}
         className="rounded-lg bg-fuchsia-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-fuchsia-500"
@@ -53,6 +64,7 @@ export default function App() {
           <FirewallFeed state={state} events={events} />
         </div>
         <aside className="scroll-thin flex min-h-0 flex-col gap-3 overflow-y-auto">
+          <Picker state={state} run={run} />
           <Approvals state={state} run={run} />
           <Trifecta state={state} run={run} />
           <StagedActions state={state} run={run} />

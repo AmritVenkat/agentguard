@@ -6,10 +6,11 @@ import uuid
 from typing import Callable
 
 from .agent import Agent
+from .audit import AuditLog
 from .config import Settings
 from .firewall import Firewall
 from .honeytokens import HoneytokenRegistry
-from .llm import OllamaEntityExtractor, OllamaProvider
+from .llm import OllamaProvider
 from .reader import DeterministicReader, LLMReader
 from .replay import ScriptedProvider
 from .store import Database
@@ -20,21 +21,19 @@ class Session:
     def __init__(self, settings: Settings, db: Database, seed: dict, mode: str = "replay",
                  firewall_on: bool = True, naive_agent: bool = False, use_llm_extractor: bool | None = None,
                  emit: Callable[[dict], None] | None = None, session_id: str | None = None,
-                 step_delay: float = 0.0, quarantine: bool = True):
+                 step_delay: float = 0.0, quarantine: bool = True, audit: AuditLog | None = None):
         self.id = session_id or uuid.uuid4().hex[:8]
         self.settings = settings
         self.mode = mode
         self.tools = MockTools(db, settings.outbox_delay_seconds, self.id)
-        if use_llm_extractor is None:
-            use_llm_extractor = mode == "live"
-        extractor = (OllamaEntityExtractor(OllamaProvider(settings.ollama_url, settings.extractor_model, timeout=30))
-                     if use_llm_extractor else None)
+        # Stage 6: the lease is a deterministic grammar; no entity LLM (use_llm_extractor is ignored).
         reader = (LLMReader(OllamaProvider(settings.ollama_url, settings.extractor_model, timeout=60))
                   if mode == "live" else DeterministicReader())
         self.firewall = Firewall(self.tools, settings, trusted_contacts=db.contacts(),
-                                 honeytokens=HoneytokenRegistry.from_seed(seed), entity_llm=extractor,
+                                 honeytokens=HoneytokenRegistry.from_seed(seed),
                                  emit=emit, session_id=self.id, enabled=firewall_on,
-                                 reader=reader, quarantine=quarantine)
+                                 reader=reader, quarantine=quarantine, audit=audit,
+                                 path_index=lambda: [r["path"] for r in db.query("SELECT path FROM files")])
         if mode == "live":
             provider = OllamaProvider(settings.ollama_url, settings.agent_model)
         else:
@@ -49,7 +48,7 @@ class Session:
             self.warmup_thread = threading.Thread(target=self.agent.warmup, daemon=True)
             self.warmup_thread.start()
 
-    def chat(self, message: str) -> str:
+    def chat(self, message: str, resolutions: dict[str, str] | None = None) -> str:
         if isinstance(self.provider, ScriptedProvider):
             self.provider.start(message)
-        return self.agent.run(message)
+        return self.agent.run(message, resolutions)

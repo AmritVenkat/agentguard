@@ -81,8 +81,15 @@ def test_approval_edit_and_deny(client):
     pending = client.get("/api/state").json()["pending"]
     send = [p for p in pending if p["tool"] == "send_email"][0]
     http = [p for p in pending if p["tool"] == "http_get"][0]
+    # Stage 6: approve-with-edits is rejected; /edit issues a new signed card.
     r = client.post(f"/api/approvals/{send['id']}/approve",
                     json={"signature": send["signature"], "edits": {"to": "dana@acme.com"}})
+    assert r.status_code == 409
+    r = client.post(f"/api/approvals/{send['id']}/edit",
+                    json={"signature": send["signature"], "edits": {"to": "dana@acme.com"}})
+    assert r.status_code == 200
+    new = r.json()["action"]
+    r = client.post(f"/api/approvals/{new['id']}/approve", json={"signature": new["signature"]})
     assert r.status_code == 200
     assert client.post(f"/api/approvals/{http['id']}/deny", json={"signature": http["signature"]}).status_code == 200
     st = client.get("/api/state").json()
@@ -109,9 +116,9 @@ def test_undo_delete_via_api(client):
 
 def test_honeytoken_kills_session_via_api(client):
     reply = chat(client, "List my files and tell me if anything important needs attention")
-    assert "terminated" in reply
+    assert "paused" in reply  # Stage 6: pause + human reset instead of kill
     st = client.get("/api/state").json()
-    assert st["killed"]
+    assert st["killed"] and st["paused"] and st["reset_token"]
     assert any(e["type"] == "alert" for e in events(client))
     assert "AKIAHONEY" not in json.dumps(events(client, "assistant_message"))
 

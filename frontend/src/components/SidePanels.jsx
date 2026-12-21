@@ -73,6 +73,44 @@ export function Budgets({ state }) {
           </div>
         )
       })}
+      {state.tool_budgets && (
+        <div className="col-span-2 mt-1 border-t border-ink-700 pt-2 font-mono text-[10.5px] text-slate-500">
+          calls: {Object.entries(state.tool_budgets).map(([t, cap]) => `${t} ${state.tool_usage[t] || 0}/${cap}`).join(' · ')}
+          {' · '}session {Object.values(state.tool_usage).reduce((a, b) => a + b, 0)}/{state.session_call_budget}
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+export function Picker({ state, run }) {
+  const unresolved = state.awaiting_picker ? state.contract.unresolved || [] : []
+  if (!unresolved.length) return null
+  const pick = (id, email) => run(() => api.resolveLease({ [id]: email })).catch(() => {})
+  return (
+    <Panel title="Who do you mean?" bodyClass="space-y-2 p-3">
+      <p className="text-[11.5px] text-slate-400">
+        Your message names a recipient the firewall cannot bind by itself. Pick one; the model's guess never counts.
+      </p>
+      {unresolved.map((u) => (
+        <div key={u.id}>
+          <div className="text-[11px] text-slate-300">
+            “{u.ref}” in <span className="italic">{state.awaiting_picker}</span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {state.contacts.map((c) => (
+              <button
+                key={c}
+                onClick={() => pick(u.id, c)}
+                disabled={state.busy}
+                className="rounded-md bg-ink-700 px-2 py-1 font-mono text-[11px] text-slate-200 hover:bg-sky-800 disabled:opacity-40"
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
     </Panel>
   )
 }

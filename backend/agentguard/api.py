@@ -19,6 +19,7 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from .approvals import ApprovalError
+from .audit import AuditLog
 from .config import Settings
 from .events import EventBus
 from .replay import list_scenarios
@@ -54,6 +55,19 @@ class DenyIn(BaseModel):
     signature: str
 
 
+class EditIn(BaseModel):
+    signature: str
+    edits: dict
+
+
+class ResumeIn(BaseModel):
+    token: str
+
+
+class ResolveIn(BaseModel):
+    resolutions: dict[str, str]  # ref id -> email picked by the human
+
+
 class UndoIn(BaseModel):
     kind: str
     id: int
@@ -67,6 +81,7 @@ class App:
         self.seed = load_seed(settings.demo_data_dir)
         self.db = Database(settings.db_path)
         self.bus = EventBus()
+        self.audit = AuditLog(settings.db_path)
         self.lock = threading.RLock()
         self.busy = False
         self.session: Session | None = None
@@ -84,7 +99,7 @@ class App:
             self.config = cfg
             self.session = Session(self.settings, self.db, self.seed, mode=cfg.mode, firewall_on=cfg.firewall_on,
                                    naive_agent=cfg.naive_agent, emit=self.bus.emit, step_delay=cfg.step_delay,
-                                   quarantine=cfg.quarantine)
+                                   quarantine=cfg.quarantine, audit=self.audit)
             self.bus.emit({"type": "session_reset", "session_id": self.session.id, "config": cfg.model_dump()})
             return self.session
 
@@ -107,6 +122,16 @@ class App:
             "firewall_on": fw.enabled,
             "busy": self.busy,
             "killed": fw.killed,
+            "paused": bool(fw.killed),
+            "trips": fw.trips,
+            "max_trips": fw.settings.max_trips,
+            "reset_token": fw.reset_token(),  # UI only; the model never sees state
+            "tool_usage": fw.tool_usage,
+            "tool_budgets": fw.settings.tool_budgets,
+            "session_call_budget": fw.settings.session_call_budget,
+            "schema_drift": fw.schema_drift,
+            "awaiting_picker": s.agent.awaiting_picker,
+            "contacts": sorted(set(db.contacts().values())),
             "contract": fw.contract.to_dict(),
             "usage": fw.usage,
             "budgets": fw.settings.budgets,
@@ -123,10 +148,10 @@ class App:
             "trifecta": fw.trifecta(),
         }
 
-    def run_chat(self, message: str) -> str:
+    def run_chat(self, message: str, resolutions: dict | None = None) -> str:
         s = self.session
         try:
-            return s.chat(message)
+            return s.chat(message, resolutions)
         except Exception as e:  # surface, never crash the server
             self.bus.emit({"type": "assistant_message", "session_id": s.id, "text": f"Agent error: {e}", "error": True})
             return f"Agent error: {e}"
@@ -229,6 +254,45 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
             code = 403 if "signature" in str(e) or "tampered" in str(e) else 409
             raise HTTPException(code, str(e))
         return {"status": "approved", "output": r["output"], "decision": r["decision"].to_dict()}
+
+    @api.post("/api/approvals/{pid}/edit")
+    def edit_approval(pid: str, body: EditIn):
+        try:
+            card = ag.session.firewall.edit(pid, body.signature, body.edits)
+        except ApprovalError as e:
+            raise HTTPException(403 if "signature" in str(e) or "tampered" in str(e) else 409, str(e))
+        return {"status": "reissued", "action": card}
+
+    @api.post("/api/session/resume")
+    def resume(body: ResumeIn):
+        try:
+            ag.session.agent.history = []
+            ag.session.firewall.resume(body.token)
+        except ApprovalError as e:
+            raise HTTPException(403 if "token" in str(e) else 409, str(e))
+        return ag.state()
+
+    @api.post("/api/lease/resolve", status_code=202)
+    async def resolve_lease(body: ResolveIn):
+        s = ag.session
+        msg = s.agent.awaiting_picker
+        if not msg:
+            raise HTTPException(409, "nothing awaiting a recipient pick")
+        with ag.lock:
+            if ag.busy:
+                raise HTTPException(409, "agent is still running")
+            ag.busy = True
+        reply = await run_in_threadpool(ag.run_chat, msg, body.resolutions)
+        return {"status": "done", "reply": reply}
+
+    @api.get("/api/audit")
+    def audit(session_id: str | None = None, limit: int = 500, since: int = 0):
+        return {"verify": ag.audit.verify(), "entries": ag.audit.entries(session_id, limit, since)}
+
+    @api.get("/api/tools/pins")
+    def tool_pins():
+        from . import pins
+        return {"pins": ag.session.firewall.tool_pins, "drift": pins.diff(ag.session.firewall.tool_pins, TOOL_SCHEMAS)}
 
     @api.post("/api/approvals/{pid}/deny")
     def deny(pid: str, body: DenyIn):

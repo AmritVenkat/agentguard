@@ -21,4 +21,9 @@ export const api = {
   deny: (id, signature) => req('POST', `/api/approvals/${id}/deny`, { signature }),
   undo: (kind, id) => req('POST', '/api/undo', { kind, id }),
   clearContext: () => req('POST', '/api/session/clear_context'),
+  // Edits never change a signed card: the server supersedes it and issues a new one.
+  edit: (id, signature, edits) => req('POST', `/api/approvals/${id}/edit`, { signature, edits }),
+  resume: (token) => req('POST', '/api/session/resume', { token }),
+  resolveLease: (resolutions) => req('POST', '/api/lease/resolve', { resolutions }),
+  audit: (since = 0) => req('GET', `/api/audit?since=${since}`),
 }

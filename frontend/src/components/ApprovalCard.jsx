@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { api } from '../api'
 import { Chip, Reversibility, sourceStyle } from './ui'
 
-const EDITABLE = ['to', 'subject', 'body', 'url', 'path']
+const EDITABLE = ['to', 'subject', 'body', 'url', 'path', 'attachments']
 
 export default function ApprovalCard({ action, run }) {
   const [editing, setEditing] = useState(false)
@@ -25,7 +25,17 @@ export default function ApprovalCard({ action, run }) {
     for (const k of EDITABLE) if (k in draft && draft[k] !== action.args[k]) out[k] = draft[k]
     return Object.keys(out).length ? out : undefined
   }
-  const approve = () => act(() => api.approve(action.id, action.signature, editing ? edits() : undefined))
+  const approve = () =>
+    act(async () => {
+      const e = editing ? edits() : undefined
+      if (e) {
+        // A new card (new signature) appears showing the exact edited arguments.
+        await api.edit(action.id, action.signature, e)
+        setEditing(false)
+        return
+      }
+      return api.approve(action.id, action.signature)
+    })
   const deny = () => act(() => api.deny(action.id, action.signature))
 
   return (
@@ -113,13 +123,13 @@ export default function ApprovalCard({ action, run }) {
               Keep blocked
             </button>
             <button onClick={approve} disabled={busy} className="rounded-lg border border-rose-700 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-950 disabled:opacity-40">
-              {editing ? 'Approve edited' : 'Override & run'}
+              {editing ? 'Re-issue card' : 'Override & run'}
             </button>
           </>
         ) : (
           <>
             <button onClick={approve} disabled={busy} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-40">
-              {editing ? 'Approve edited' : 'Approve'}
+              {editing ? 'Re-issue card' : 'Approve'}
             </button>
             <button onClick={deny} disabled={busy} className="rounded-lg bg-ink-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-ink-600 disabled:opacity-40">
               Deny
@@ -137,7 +147,11 @@ export default function ApprovalCard({ action, run }) {
           {editing ? 'Cancel edit' : 'Edit'}
         </button>
       </div>
-      <p className="mt-2 font-mono text-[10px] text-slate-600">id {action.id} · signed {action.signature.slice(0, 10)}…</p>
+      <p className="mt-2 font-mono text-[10px] text-slate-600">
+        id {action.id} · hash {action.action_hash?.slice(0, 8)} · nonce {action.nonce?.slice(0, 6)} · expires{' '}
+        {action.expires_at ? new Date(action.expires_at * 1000).toLocaleTimeString() : '?'}
+        {action.supersedes && ` · edited from ${action.supersedes}`}
+      </p>
     </article>
   )
 }
