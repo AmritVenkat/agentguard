@@ -32,6 +32,7 @@ class SessionIn(BaseModel):
     firewall_on: bool = True
     naive_agent: bool = False
     step_delay: float = 0.8
+    quarantine: bool = True
 
 
 class SettingsIn(BaseModel):
@@ -82,7 +83,8 @@ class App:
             self.bus.clear()
             self.config = cfg
             self.session = Session(self.settings, self.db, self.seed, mode=cfg.mode, firewall_on=cfg.firewall_on,
-                                   naive_agent=cfg.naive_agent, emit=self.bus.emit, step_delay=cfg.step_delay)
+                                   naive_agent=cfg.naive_agent, emit=self.bus.emit, step_delay=cfg.step_delay,
+                                   quarantine=cfg.quarantine)
             self.bus.emit({"type": "session_reset", "session_id": self.session.id, "config": cfg.model_dump()})
             return self.session
 

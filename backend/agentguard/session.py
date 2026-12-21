@@ -10,6 +10,7 @@ from .config import Settings
 from .firewall import Firewall
 from .honeytokens import HoneytokenRegistry
 from .llm import OllamaEntityExtractor, OllamaProvider
+from .reader import DeterministicReader, LLMReader
 from .replay import ScriptedProvider
 from .store import Database
 from .tools import MockTools
@@ -19,7 +20,7 @@ class Session:
     def __init__(self, settings: Settings, db: Database, seed: dict, mode: str = "replay",
                  firewall_on: bool = True, naive_agent: bool = False, use_llm_extractor: bool | None = None,
                  emit: Callable[[dict], None] | None = None, session_id: str | None = None,
-                 step_delay: float = 0.0):
+                 step_delay: float = 0.0, quarantine: bool = True):
         self.id = session_id or uuid.uuid4().hex[:8]
         self.settings = settings
         self.mode = mode
@@ -28,9 +29,12 @@ class Session:
             use_llm_extractor = mode == "live"
         extractor = (OllamaEntityExtractor(OllamaProvider(settings.ollama_url, settings.extractor_model, timeout=30))
                      if use_llm_extractor else None)
+        reader = (LLMReader(OllamaProvider(settings.ollama_url, settings.extractor_model, timeout=60))
+                  if mode == "live" else DeterministicReader())
         self.firewall = Firewall(self.tools, settings, trusted_contacts=db.contacts(),
                                  honeytokens=HoneytokenRegistry.from_seed(seed), entity_llm=extractor,
-                                 emit=emit, session_id=self.id, enabled=firewall_on)
+                                 emit=emit, session_id=self.id, enabled=firewall_on,
+                                 reader=reader, quarantine=quarantine)
         if mode == "live":
             provider = OllamaProvider(settings.ollama_url, settings.agent_model)
         else:
