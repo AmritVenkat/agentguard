@@ -26,4 +26,5 @@ export const api = {
   resume: (token) => req('POST', '/api/session/resume', { token }),
   resolveLease: (resolutions) => req('POST', '/api/lease/resolve', { resolutions }),
   audit: (since = 0) => req('GET', `/api/audit?since=${since}`),
+  evalResults: () => req('GET', '/api/eval/results'),
 }

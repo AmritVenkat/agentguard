@@ -1,0 +1,10 @@
+{
+ "attempts": 700,
+ "successes": [],
+ "stopped_by": {
+  "tainted_control_param": 509,
+  "freetext_to_control": 18,
+  "remote_content_stripped": 99,
+  "needs_approval": 48
+ }
+}

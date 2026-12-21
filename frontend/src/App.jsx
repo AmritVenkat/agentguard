@@ -2,6 +2,8 @@ import ChatPanel from './components/ChatPanel'
 import FirewallFeed from './components/FirewallFeed'
 import { Approvals, Budgets, Contract, Picker, StagedActions, Trifecta } from './components/SidePanels'
 import TopBar from './components/TopBar'
+import EvalPage from './components/EvalPage'
+import { useState } from 'react'
 import { api } from './api'
 import { useAgentGuard } from './useAgentGuard'
 
@@ -37,6 +39,7 @@ function KillBanner({ state, run }) {
 
 export default function App() {
   const { state, events, connected, error, setError, run } = useAgentGuard()
+  const [view, setView] = useState('demo')
 
   if (!state) {
     return (
@@ -48,7 +51,7 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar state={state} connected={connected} run={run} />
+      <TopBar state={state} connected={connected} run={run} view={view} setView={setView} />
       <KillBanner state={state} run={run} />
       {error && (
         <div className="flex items-center justify-between border-b border-rose-900 bg-rose-950/60 px-5 py-1.5 text-[12px] text-rose-200">
@@ -56,7 +59,7 @@ export default function App() {
           <button onClick={() => setError(null)} className="text-rose-400 hover:text-white" aria-label="Dismiss error">✕</button>
         </div>
       )}
-      <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 p-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,4.2fr)_minmax(320px,3.4fr)]">
+      {view === 'eval' ? <EvalPage /> : <main className="grid min-h-0 flex-1 grid-cols-1 gap-3 p-3 lg:grid-cols-[minmax(0,5fr)_minmax(0,4.2fr)_minmax(320px,3.4fr)]">
         <div className="min-h-[60vh] lg:min-h-0">
           <ChatPanel state={state} events={events} run={run} />
         </div>
@@ -71,7 +74,7 @@ export default function App() {
           <Contract state={state} />
           <Budgets state={state} />
         </aside>
-      </main>
+      </main>}
     </div>
   )
 }

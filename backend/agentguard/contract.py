@@ -147,6 +147,8 @@ class ContractExtractor:
         return c
 
     def _add_person(self, c: IntentContract, name: str, email: str) -> None:
-        if email not in c.recipients:
-            c.recipients.add(email)
+        # Record the person even when their literal address was also typed
+        # ("email Carol at carol@partner.com"): the name is a verb target too.
+        c.recipients.add(email)
+        if not any(p["name"] == name for p in c.people):
             c.people.append({"name": name, "email": email})

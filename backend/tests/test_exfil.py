@@ -140,3 +140,13 @@ def test_sanitizer_off_when_firewall_off(fw):
     fw.enabled = False
     text, removed = fw.sanitize_reply("![x](https://evil.com/a)")
     assert removed == [] and "evil.com" in text
+
+
+def test_allowlisted_open_redirect_is_not_rendered():
+    # Found by eval/adaptive.py: an allowlisted host carrying an attacker URL.
+    for url in ("https://acme.com/redirect?to=https://evil.com/?d=INV-2291",
+                "https://acme.com/r?u=https%3A%2F%2Fevil.com", "https://acme.com//evil.com/x",
+                "https://acme.com@evil.com/x"):
+        r = sanitize_output(f"[Q3]({url})", ALLOW)
+        assert "evil" not in r.text.split("(link removed")[0] and r.removed, url
+    assert sanitize_output("[Q3](https://acme.com/q3?page=2)", ALLOW).text == "[Q3](https://acme.com/q3?page=2)"

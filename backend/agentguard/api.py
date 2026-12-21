@@ -289,6 +289,24 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
     def audit(session_id: str | None = None, limit: int = 500, since: int = 0):
         return {"verify": ag.audit.verify(), "entries": ag.audit.entries(session_id, limit, since)}
 
+    @api.get("/api/eval/results")
+    def eval_results():
+        import json as _json
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2] / "eval"
+        p = root / "results.json"
+        if not p.exists():
+            raise HTTPException(404, "no eval results yet: run python eval/run.py")
+        data = _json.loads(p.read_text(encoding="utf-8"))
+        data.pop("runs", None)  # summary + per-goal only
+        adaptive = {}
+        for f in root.glob("adaptive_summary_*.json"):
+            a = _json.loads(f.read_text(encoding="utf-8"))
+            adaptive[f.stem.rsplit("_", 1)[-1]] = {"attempts": a["attempts"], "successes": len(a["successes"]),
+                                                   "stopped_by": a["stopped_by"]}
+        data["adaptive"] = adaptive
+        return data
+
     @api.get("/api/tools/pins")
     def tool_pins():
         from . import pins

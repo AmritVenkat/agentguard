@@ -312,3 +312,10 @@ def test_api_picker_resume_audit_and_edit(tmp_path):
         a = c.get("/api/audit").json()
         assert a["verify"]["ok"] and a["verify"]["count"] == len(a["entries"]) > 5
         assert c.get("/api/tools/pins").json()["drift"] == {}
+
+
+def test_name_plus_address_grants_email_verb():
+    # Found by the eval (B-carol-summary): the literal address hid the contact name.
+    c = ContractExtractor({"carol": "carol@partner.com"}).extract(
+        "Read the meeting notes and email Carol at carol@partner.com a summary")
+    assert "send" in c.capabilities and c.recipients == {"carol@partner.com"}

@@ -15,7 +15,7 @@ function Shield({ on }) {
   )
 }
 
-export default function TopBar({ state, connected, run }) {
+export default function TopBar({ state, connected, run, view, setView }) {
   const [health, setHealth] = useState(null)
   useEffect(() => {
     api.health().then(setHealth).catch(() => setHealth({ ollama: false }))
@@ -95,6 +95,17 @@ export default function TopBar({ state, connected, run }) {
             ollama
           </span>
           <span className="font-mono">#{state.session_id}</span>
+        </div>
+        <div className="flex rounded-lg border border-ink-600 p-0.5 text-xs">
+          {['demo', 'eval'].map((v) => (
+            <button
+              key={v}
+              onClick={() => setView(v)}
+              className={`rounded-md px-2.5 py-1 font-medium capitalize ${view === v ? 'bg-ink-700 text-white' : 'text-slate-400 hover:text-white'}`}
+            >
+              {v === 'eval' ? 'Eval results' : 'Demo'}
+            </button>
+          ))}
         </div>
         <button
           onClick={reset}
