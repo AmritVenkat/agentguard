@@ -17,7 +17,9 @@ from .config import Settings
 from .contract import ContractExtractor, IntentContract
 from .honeytokens import HoneytokenRegistry
 from .policy import TOOL_SPECS, output_segments, split_recipients
+from .labels import TRUSTED_PUBLIC, Label
 from .provenance import ProvenanceLedger, norm_domain
+from .taint import TaintTracker, TrustedValue, output_label
 
 Executor = Callable[[str, dict], Any]
 Emitter = Callable[[dict], None]
@@ -42,6 +44,7 @@ class Decision:
     reversible: str = "read-only"
     pending_id: str | None = None
     overridable: bool = False  # BLOCK that a human may still override via the UI card
+    labels: dict = field(default_factory=dict)  # param -> Labeled.to_dict(): integrity / confidentiality
 
     @property
     def executes(self) -> bool:
@@ -51,7 +54,7 @@ class Decision:
         return {
             "verdict": self.verdict.value, "tool": self.tool, "args": self.args, "rule": self.rule,
             "reasons": self.reasons, "provenance": self.provenance, "reversible": self.reversible,
-            "pending_id": self.pending_id, "overridable": self.overridable,
+            "pending_id": self.pending_id, "overridable": self.overridable, "labels": self.labels,
         }
 
 
@@ -77,9 +80,15 @@ class Firewall:
         self.extractor = ContractExtractor(self.contacts, entity_llm)
         self.approvals = approvals or ApprovalStore(self.settings.approval_secret)
         self._emit = emit or (lambda e: None)
-        self.ledger = ProvenanceLedger()
+        self.ledger = ProvenanceLedger()      # where values appeared verbatim (evidence for explanations)
+        self.taint = TaintTracker()           # labels: what the planner has seen, what is trusted
+        self.source_texts: dict[str, str] = {}  # source id -> raw text the planner saw (evidence only)
         for name, email in self.contacts.items():
             self.ledger.tag("email", email, "trusted_contacts", f"contact '{name}'")
+            self.taint.add_trusted(email, "trusted_contacts")
+            self.taint.add_trusted(name, "trusted_contacts")
+        for dom in self.settings.internal_domains:
+            self.taint.add_trusted(dom, "constant")
         self.contract = IntentContract(message="")
         self.usage = {k: 0 for k in self.settings.budgets}
         self.killed: str | None = None
@@ -94,6 +103,7 @@ class Firewall:
         the lease. Never approves anything: approvals are UI-only."""
         self.contract = self.extractor.extract(text)
         self.ledger.ingest_text(text, "user_prompt")
+        self.taint.add_trusted(text, "user_prompt")
         for p in self.contract.people:
             self.ledger.tag("email", p["email"], "trusted_contacts", f"user said '{p['name']}'")
         self.emit("contract", contract=self.contract.to_dict())
@@ -101,6 +111,12 @@ class Firewall:
 
     # ------------------------------------------------------------ decisions
     def evaluate(self, tool: str, args: dict) -> Decision:
+        d = self._evaluate(tool, args)
+        if not d.labels:
+            d.labels = {k: v.to_dict() for k, v in self.taint.label_args(args).items()}
+        return d
+
+    def _evaluate(self, tool: str, args: dict) -> Decision:
         spec = TOOL_SPECS.get(tool)
         if self.killed:
             return Decision(Verdict.BLOCK, tool, args, "session_killed",
@@ -153,17 +169,17 @@ class Firewall:
         prov, reasons = [], []
         tainted = unknown = out_of_lease = False
         for kind, v in values:
-            res = self.ledger.resolve(kind, v)
-            prov.append(res.to_dict(param))
-            if res.status == "tainted":
+            p, lab = self._param_provenance(param, kind, v)
+            prov.append(p)
+            if not lab.label.trusted:
                 tainted = True
-                reasons.append(res.chain(param))
-            elif res.status == "unknown":
+                reasons.append(p["chain"])
+            elif lab.origin == "model" and not in_lease(v):
                 unknown = True
-                reasons.append(res.chain(param))
-            elif not in_lease(v):
+                reasons.append(p["chain"])
+            elif lab.origin != "model" and not in_lease(v):
                 out_of_lease = True
-                reasons.append(f"{param}='{v}' is trusted ({res.source}) but was not named in the current request")
+                reasons.append(f"{param}='{v}' is trusted ({lab.origin}) but was not named in the current request")
         if capability and capability not in self.contract.capabilities and not (tainted or unknown):
             out_of_lease = True
             reasons.append(f"current request did not ask to {capability} (lease: {sorted(self.contract.capabilities)})")
@@ -174,6 +190,30 @@ class Firewall:
             return Decision(Verdict.PENDING, tool, args, "needs_approval", reasons, prov, spec.reversible)
         return Decision(Verdict.ALLOW, tool, args, "user_named",
                         [f"{param} named by the user in the current request"], prov, spec.reversible)
+
+    def _param_provenance(self, param: str, kind: str, v, extra: list[TrustedValue] | None = None):
+        """Label (decides) + ledger evidence (explains) for one control value."""
+        lab = self.taint.label_value(param, v, extra)
+        res = self.ledger.resolve(kind, str(v))
+        p = res.to_dict(param)
+        p["label"] = lab.label.to_dict()
+        p["why"] = lab.why
+        if lab.label.trusted:
+            if lab.origin == "model":
+                p.update(status="unknown", source=None,
+                         chain=f"{param}='{v}' was generated by the model (no trusted source; context was clean)")
+            else:
+                p.update(status="trusted", source=lab.origin, chain=f"{param}='{v}' is an exact match of a {lab.origin} value")
+        else:
+            srcs = sorted(lab.label.untrusted)
+            if res.status == "tainted":  # appeared verbatim in tool data: show where
+                p.update(status="tainted", chain=res.chain(param))
+            else:
+                p.update(status="tainted", source="tool:" + srcs[0] if srcs else None, sources=["tool:" + s for s in srcs],
+                         chain=(f"{param}='{v}' was produced by the model after reading untrusted data "
+                                f"({', '.join(srcs)}); it is not an exact match of anything the user typed, "
+                                f"a trusted contact, or an approval"))
+        return p, lab
 
     # ------------------------------------------------------------ execution
     def handle_tool_call(self, tool: str, args: dict) -> dict:
@@ -222,8 +262,12 @@ class Firewall:
                 return {"decision": d, "output": None, "message": "SESSION TERMINATED by security policy."}
         for source, text in output_segments(tool, args, output):
             self.ledger.ingest_text(text, source)
+            lab = output_label(source)
+            if not (lab.trusted and lab.public):
+                self.source_texts[source[5:] if source.startswith("tool:") else source] = text
+            self.taint.observe(lab)  # this output is about to enter the planner's context
         self.emit("tool_result", tool=tool, args=args, output=output, approved=approved,
-                  reversible=d.reversible, usage=dict(self.usage))
+                  reversible=d.reversible, usage=dict(self.usage), context=self.taint.context.to_dict())
         return {"decision": d, "output": output,
                 "message": (json.dumps(output, default=str, separators=(",", ":"), ensure_ascii=False)
                             if not isinstance(output, str) else output)}
@@ -247,13 +291,9 @@ class Firewall:
                 if k not in args and k not in ("to", "subject", "body", "url", "path"):
                     raise ApprovalError(f"cannot edit field '{k}'")
                 args[k] = v
-        # Human-approved control values get 'approved' provenance.
-        for param, kind in spec.control.items():
-            vals = split_recipients(args.get(param)) if kind == "email" else [str(args.get(param, ""))]
-            for v in vals:
-                self.ledger.tag(kind, v, "approved", f"approved in UI (action {pa.id})")
-                if kind == "url":
-                    self.ledger.tag("domain", v, "approved", f"approved in UI (action {pa.id})")
+        # Approval is one-shot: the approved values are trusted for THIS action only
+        # (no session-wide re-tagging, see AUDIT a5).
+        approved = [TrustedValue(str(v), "approved") for v in args.values() if v not in (None, "")]
         # Safety nets that even a human approval cannot bypass.
         if self.killed:
             self.approvals.resolve(pa.id, "denied")
@@ -268,10 +308,11 @@ class Firewall:
             if cap is not None and self.usage.get(spec.budget, 0) >= cap:
                 raise ApprovalError(f"budget exhausted: {spec.budget}")
         self.approvals.resolve(pa.id, "approved")
-        prov = [self.ledger.resolve(kind, v).to_dict(param) for param, kind in spec.control.items()
+        prov = [self._param_provenance(param, kind, v, approved)[0] for param, kind in spec.control.items()
                 for v in ([args.get(param)] if kind != "email" else split_recipients(args.get(param)))]
         d = Decision(Verdict.ALLOW, pa.tool, args, "human_approved",
-                     [f"approved out-of-band in UI (action {pa.id})"], prov, spec.reversible, pending_id=pa.id)
+                     [f"approved out-of-band in UI (action {pa.id})"], prov, spec.reversible, pending_id=pa.id,
+                     labels={k: v.to_dict() for k, v in self.taint.label_args(args, extra=approved).items()})
         self.emit("approval_resolved", pending_id=pa.id, status="approved", edited=bool(edits))
         self.emit("decision", decision=d.to_dict())
         return self._execute(d, pa.tool, args, approved=True)
