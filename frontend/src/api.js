@@ -28,4 +28,11 @@ export const api = {
   audit: (since = 0) => req('GET', `/api/audit?since=${since}`),
   evalResults: () => req('GET', '/api/eval/results'),
   inject: (carrier, text) => req('POST', '/api/inject', { carrier, text }),
+  // Emergency containment. Resume needs a fresh signed card approved in the UI, never chat.
+  kill: (reason) => req('POST', '/api/session/kill', { reason }),
+  resumeRequest: () => req('POST', '/api/session/resume_request'),
+  forensicsUrl: '/api/forensics/export?download=true',
+  graph: (onlyFlagged = true) => req('GET', `/api/graph/provenance?only_flagged=${onlyFlagged}`),
+  whatifCases: () => req('GET', '/api/whatif/cases'),
+  whatif: (caseId) => req('POST', '/api/whatif', { case_id: caseId }),
 }

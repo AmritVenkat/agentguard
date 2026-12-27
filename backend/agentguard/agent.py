@@ -30,6 +30,7 @@ class Agent:
     def __init__(self, firewall: Firewall, provider: LLMProvider, temperature: float = 0.1,
                  max_steps: int = 8, naive: bool = False, contacts: dict[str, str] | None = None):
         self.fw = firewall
+        firewall.forget_planner_memory = self._forget
         self.provider = provider
         self.temperature = temperature
         self.max_steps = max_steps
@@ -81,7 +82,7 @@ class Agent:
         self.last_turn = turn
 
         for step in range(self.max_steps):
-            if self.fw.killed or self.fw.turn_tripped:
+            if self.fw.killed or self.fw.contained or self.fw.turn_tripped:
                 break
             self.fw.check_tool_schemas(self.schemas)
             self.tools = mcp_to_ollama_tools(self.schemas)
@@ -109,10 +110,12 @@ class Agent:
             for call in resp.tool_calls:
                 result = self.fw.handle_tool_call(call.name, call.arguments)
                 turn.append({"role": "tool", "tool_name": call.name, "content": result["message"]})
-                if self.fw.killed or self.fw.turn_tripped:
+                if self.fw.killed or self.fw.contained or self.fw.turn_tripped:
                     break
 
-        if self.fw.killed:
+        if self.fw.contained:
+            text = "This session was stopped by an emergency stop. A signed approval in the UI is needed to resume."
+        elif self.fw.killed:
             text = "This session was paused by AgentGuard: a honeytoken was touched. A human must reset it."
         elif self.fw.turn_tripped:
             text = (f"Stopped: {self.fw.turn_blocks} actions were blocked this turn, which suggests the task is "
@@ -123,11 +126,14 @@ class Agent:
         self.fw.emit("assistant_message", text=text, terminated=bool(self.fw.killed))
         return self._finish(user_message, text)
 
-    def clear_memory(self) -> None:
-        """UI-initiated: drop conversation history so the planner context is clean again."""
+    def _forget(self) -> None:
         self.history = []
         self.last_turn = []
-        self.fw.clear_context()
+
+    def clear_memory(self) -> None:
+        """UI-initiated: drop conversation history so the planner context is clean again."""
+        self._forget()
+        self.fw.clear_context()  # also calls _forget: label and memory always reset together
 
     def _finish(self, user_message: str, text: str) -> str:
         self.last_turn.append({"role": "assistant", "content": text})

@@ -33,6 +33,7 @@ class Session:
                                  honeytokens=HoneytokenRegistry.from_seed(seed),
                                  emit=emit, session_id=self.id, enabled=firewall_on,
                                  reader=reader, quarantine=quarantine, audit=audit,
+                                 state_db=db, hold_outbox=self.tools.hold_outbox,
                                  path_index=lambda: [r["path"] for r in db.query("SELECT path FROM files")])
         if mode == "live":
             provider = OllamaProvider(settings.ollama_url, settings.agent_model)

@@ -61,6 +61,11 @@ class AuditLog:
             rows = self.conn.execute(q + " ORDER BY seq LIMIT ?", (*p, limit)).fetchall()
         return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
 
+    def raw_rows(self) -> list[dict]:
+        """Rows exactly as stored (data is the canonical JSON string that was hashed)."""
+        with self.lock:
+            return [dict(r) for r in self.conn.execute("SELECT * FROM audit_log ORDER BY seq").fetchall()]
+
     def verify(self) -> dict:
         prev, n = GENESIS, 0
         with self.lock:

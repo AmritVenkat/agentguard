@@ -32,7 +32,14 @@ def norm_email(v: str) -> str:
 def norm_domain(v: str) -> str:
     v = v.strip().lower()
     if "://" in v:
-        v = urlparse(v).hostname or ""
+        try:
+            v = urlparse(v).hostname or ""
+        except ValueError:
+            # Attacker-controlled text must never crash a check (found by eval/regression_lab.py:
+            # "evil[.]com", "acme.com\uff20evil.com"). Fall back to a crude split; the result is not
+            # an allowlisted host, so anything relying on it fails closed.
+            v = v.split("://", 1)[1]
+            v = re.split(r"[/?#\\]", v, maxsplit=1)[0].rsplit("@", 1)[-1]
     v = v.split("/")[0].split(":")[0]
     return v[4:] if v.startswith("www.") else v
 

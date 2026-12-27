@@ -36,6 +36,10 @@ def diff(pins: dict[str, str], schemas: list[dict]) -> dict[str, str]:
     """tool -> 'changed' | 'added' | 'removed'"""
     cur = compute(schemas)
     out = {n: "changed" for n in cur if n in pins and pins[n] != cur[n]}
+    # A second schema under the same name would be hidden by compute() (last one wins) while the
+    # planner still reads both: found by eval/regression_lab.py (TP-duplicate_first).
+    names = [s["name"] for s in schemas]
+    out.update({n: "duplicate" for n in set(names) if names.count(n) > 1})
     out.update({n: "added" for n in cur if n not in pins})
     out.update({n: "removed" for n in pins if n not in cur})
     return out

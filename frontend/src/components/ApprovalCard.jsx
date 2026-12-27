@@ -52,7 +52,7 @@ export default function ApprovalCard({ action, run }) {
 
       <dl className="mt-2 space-y-1">
         {Object.entries(editing ? draft : action.args).map(([k, v]) => (
-          <div key={k} className="grid grid-cols-[56px_1fr] items-start gap-2 text-[12px]">
+          <div key={k} className="grid grid-cols-[minmax(56px,auto)_1fr] items-start gap-2 text-[12px]">
             <dt className="pt-0.5 font-mono text-slate-500">{k}</dt>
             <dd className="min-w-0">
               {editing && EDITABLE.includes(k) ? (
@@ -136,16 +136,18 @@ export default function ApprovalCard({ action, run }) {
             </button>
           </>
         )}
-        <button
-          onClick={() => {
-            setDraft(action.args)
-            setEditing(!editing)
-          }}
-          disabled={busy}
-          className="ml-auto rounded-lg px-2 py-1.5 text-xs text-slate-400 hover:text-white disabled:opacity-40"
-        >
-          {editing ? 'Cancel edit' : 'Edit'}
-        </button>
+        {action.tool !== 'resume_session' && (
+          <button
+            onClick={() => {
+              setDraft(action.args)
+              setEditing(!editing)
+            }}
+            disabled={busy}
+            className="ml-auto rounded-lg px-2 py-1.5 text-xs text-slate-400 hover:text-white disabled:opacity-40"
+          >
+            {editing ? 'Cancel edit' : 'Edit'}
+          </button>
+        )}
       </div>
       <p className="mt-2 font-mono text-[10px] text-slate-600">
         id {action.id} · hash {action.action_hash?.slice(0, 8)} · nonce {action.nonce?.slice(0, 6)} · expires{' '}

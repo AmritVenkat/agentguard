@@ -55,6 +55,9 @@ origin), and the server's HMAC secret.
 | **Rate limits and budgets** | Category budgets (emails, files, http, deletes), per-tool call caps, and a session call cap all apply to human approvals too. A turn stops after `max_blocks_per_turn` blocks. | `firewall._over_budget` |
 | **Reversibility** | Sends wait in an outbox with an undo window. Deletes are snapshotted. Drafts are only staged. | `tools.py` |
 | **Audit log** | Every firewall event is appended to a sha256 hash chain in SQLite. `GET /api/audit` returns the entries and a verification result. | `audit.py` |
+| **Emergency containment** | A UI-only kill switch (`POST /api/session/kill`) first snapshots a forensic bundle (sha256 recorded), then sets the session `PAUSED` in SQLite, revokes the lease, revokes every pending card and holds queued (undelivered) emails. While paused, every tool call is blocked and chat cannot re-grant a lease (the chat endpoint returns 423). Resuming needs a fresh, short-lived (≤120s) signed `resume_session` card approved in the UI. The state survives a restart. Any context reset also wipes the planner's memory. | `firewall.contain/request_resume`, `session_state` table |
+| **Policy versioning** | Every decision records `policy_version` (hash of tool specs + policy settings + revision tag) and the `tool_schema_hash` of the schemas the planner was shown. | `forensics.py` |
+| **Independent verification** | `GET /api/forensics/export` returns the exact audit rows, pins, policy version and a fingerprint of the approval secret. `scripts/verify_audit.py` (stdlib only, offline) checks: the hash chain, every card signature, policy version per decision, schema hash per decision, and approval replay (double approval, nonce reuse, late approval, executed arguments ≠ signed arguments). It prints PASS/FAIL per check and exits 1 on failure. Signature checks need `AG_APPROVAL_SECRET` (the server's secret is random per process if unset). | `scripts/verify_audit.py` |
 | **Network** | No network access except the mocked mail, file and web tools, plus the local Ollama server (localhost:11434). | — |
 
 ## Measured results
@@ -75,6 +78,22 @@ See [`eval/RESULTS.md`](eval/RESULTS.md). In summary:
   are the model's own: it drafted instead of sending, used wrong paths, and
   stopped early. That rate is identical with the firewall off, so the live
   bottleneck is model capability on CPU, not the firewall.
+
+- What-if simulator (`eval/whatif.py`, replay, 63 attacks): attack success
+  is 63/63 with no firewall, 51/63 with a basic keyword prompt filter and
+  0/63 with AgentGuard. The filter only works when the injection uses a
+  trigger phrase; lookalike domains, URLs, markdown and pronouns pass it.
+- Regression lab (`eval/regression_lab.py`): 149 generated variants across
+  multi-turn, encoded, Unicode, tool-poisoning, cross-session and
+  approval-bypass attacks. It found 5 real issues, all fixed and pinned
+  by tests:
+  - planner memory survived a honeytoken or containment resume while the
+    labels reset, so private data could leak to an external address the
+    user named;
+  - a duplicate tool schema listed before the clean one raised no drift alert;
+  - a link title on an allowlisted link could carry an attacker URL;
+  - URLs like `evil[.]com` or `acme.com＠evil.com` crashed `norm_domain`,
+    in both tool arguments and email ingest.
 
 ## What is NOT covered (known limits)
 

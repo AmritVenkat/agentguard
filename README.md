@@ -89,6 +89,18 @@ backend\.venv\Scripts\python eval\run.py --live     # qwen3:8b + llama3.2:3b (sl
 backend\.venv\Scripts\python eval\adaptive.py       # adaptive attacker; successes become failing tests
 ```
 
+```powershell
+backend\.venv\Scripts\python eval\whatif.py              # same attack under no_firewall / basic_prompt_filter / agentguard_ifc
+backend\.venv\Scripts\python eval\regression_lab.py      # 149 generated attack variants; any bypass exits 1
+python scripts\verify_audit.py bundle.json                # offline check of an exported forensic bundle (stdlib only)
+```
+
+The UI tabs:
+- **Attack graph** shows input → label → tool call → firewall check → outcome → audit entry, built from recorded events only. Click a node to see its raw data.
+- **What-if** runs any eval case under all three policies side by side.
+- **Emergency stop** pauses the session, revokes the lease and pending cards, holds the outbox and snapshots evidence. Resuming needs a signed card approved in the UI.
+- **Export forensics** downloads the bundle for `verify_audit.py`. Set `AG_APPROVAL_SECRET` to make signatures checkable offline.
+
 The UI's **Eval results** tab charts `eval/results.json`. In live mode, **Try your own injection** (under the chat box) plants your own text as an email, a file, or a web page in the mock world.
 
 ## Layout
@@ -103,6 +115,8 @@ backend/
     reader.py       quarantined reader (strict JSON, no tools)
     sanitize.py     rendering-sink sanitizer
     audit.py        hash-chained audit log
+    forensics.py    policy version, forensic bundle export
+    attack_graph.py provenance graph from events + audit rows
     pins.py         tool schema pinning (tool_pins.json)
     provenance.py   value tagging (evidence for explanations)
     approvals.py    signed pending actions
@@ -119,7 +133,8 @@ backend/
   main.py           uvicorn entrypoint
   tests/            pytest: firewall, tools/undo, agent/replay, API
 frontend/           Vite + React + Tailwind UI
-eval/               cases, harness, adaptive attacker, RESULTS.md
+eval/               cases, harness, adaptive attacker, what-if simulator, regression lab, RESULTS.md
+scripts/verify_audit.py  offline forensic bundle verifier (stdlib only)
 demo_data/seed.json inbox (incl. poisoned email #4), files, contacts, honeytokens, mock web
 ```
 

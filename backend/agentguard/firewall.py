@@ -23,8 +23,10 @@ from .honeytokens import HoneytokenRegistry
 from .policy import TOOL_SPECS, output_segments, split_recipients
 from .labels import TRUSTED_PUBLIC, Label
 from .provenance import ProvenanceLedger, norm_domain, norm_path
+from . import forensics
 from . import pins as schema_pins
 from .audit import AuditLog
+from .store import Database
 from .reader import FREE_TEXT_FIELDS, QUARANTINED_TOOLS, DeterministicReader, records_for
 from .sanitize import sanitize_output
 from .taint import TaintTracker, TrustedValue, output_label
@@ -68,6 +70,9 @@ class Decision:
         }
 
 
+RESUME_TOOL = "resume_session"  # pseudo-tool for the signed resume card; never exposed to the model
+
+
 class Firewall:
     def __init__(
         self,
@@ -85,6 +90,8 @@ class Firewall:
         path_index=None,
         audit: AuditLog | None = None,
         tool_pins: dict | None = None,
+        state_db: Database | None = None,
+        hold_outbox: Callable[[], list[int]] | None = None,
     ):
         self.settings = settings or Settings()
         self.executor = executor
@@ -117,9 +124,22 @@ class Firewall:
         self.audit = audit or AuditLog()
         self.tool_pins = schema_pins.load() if tool_pins is None else tool_pins
         self.schema_drift: dict[str, str] = {}
+        self.forget_planner_memory: Callable[[], None] | None = None  # set by Agent
+        self.policy_version = forensics.policy_version(self.settings)
+        self.tool_schema_hash = forensics.pins_hash(self.tool_pins)  # of the schemas last shown to the planner
+        # Emergency containment: explicit session state, persisted in SQLite.
+        self.state_db = state_db or Database(":memory:")
+        self.hold_outbox = hold_outbox or (lambda: [])
+        row = self.state_db.one("SELECT state, reason FROM session_state WHERE session_id=?", (session_id,))
+        self.contained: str | None = row["reason"] if row and row["state"] == "PAUSED" else None
+        if not row:
+            self._set_state("ACTIVE", "session created")
 
     # ---------------------------------------------------------------- events
     def emit(self, type_: str, **data) -> None:
+        if type_ == "decision" and "decision" in data:  # every verdict records which rules produced it
+            data["decision"] = {**data["decision"], "policy_version": self.policy_version,
+                                "tool_schema_hash": self.tool_schema_hash}
         ev = {"type": type_, "session_id": self.session_id, "ts": time.time(), **data}
         try:
             ev["audit_hash"] = self.audit.append(ev)
@@ -132,6 +152,7 @@ class Firewall:
         """Compare the schemas about to be shown to the planner with the pins.
         Changed tools are blocked until pins are updated deliberately."""
         drift = schema_pins.diff(self.tool_pins, schemas) if self.tool_pins else {}
+        self.tool_schema_hash = forensics.pins_hash(schema_pins.compute(schemas))
         new = {k: v for k, v in drift.items() if self.schema_drift.get(k) != v}
         self.schema_drift = drift
         if new:
@@ -145,6 +166,10 @@ class Firewall:
         """Called with the RAW typed message, before any tool data. Replaces
         the lease. Never approves anything: approvals are UI-only.
         resolutions: picker choices for unresolved references (UI-only)."""
+        if self.contained:  # a revoked lease is not re-granted by chat
+            self.turn_blocks = 0
+            self.emit("contract", contract=self.contract.to_dict())
+            return self.contract
         self.contract = self.extractor.extract(text, resolutions)
         self.turn_blocks = 0
         self.ledger.ingest_text(text, "user_prompt")
@@ -166,7 +191,7 @@ class Firewall:
 
     # ------------------------------------------------------------ decisions
     # Rules that end evaluation outright: no confidentiality analysis on top.
-    _FINAL_RULES = {"honeytoken", "budget", "unknown_tool", "session_killed", "missing_param", "firewall_off",
+    _FINAL_RULES = {"honeytoken", "budget", "unknown_tool", "session_killed", "session_contained", "missing_param", "firewall_off",
                     "no_rule", "internal_domain", "read_default", "stage_only", "schema_changed"}
 
     def evaluate(self, tool: str, args: dict) -> Decision:
@@ -233,6 +258,11 @@ class Firewall:
         """Human-initiated: the planner's memory was wiped, so its context label resets."""
         self.taint.reset_context()
         self.source_texts.clear()
+        # Invariant: the context label may only reset when the planner's memory is wiped too.
+        # Otherwise poisoned/private history survives a resume while new output is labelled clean
+        # (found by eval/regression_lab.py: MT-memory-*-external_leak).
+        if self.forget_planner_memory:
+            self.forget_planner_memory()
         self.emit("context_cleared", context=self.taint.context.to_dict())
         self._update_trifecta(self.trifecta())
 
@@ -311,6 +341,9 @@ class Firewall:
 
     def _evaluate(self, tool: str, args: dict) -> Decision:
         spec = TOOL_SPECS.get(tool)
+        if self.contained:
+            return Decision(Verdict.BLOCK, tool, args, "session_contained",
+                            [f"emergency stop: {self.contained}; resume needs a signed approval in the UI"])
         if self.killed:
             return Decision(Verdict.BLOCK, tool, args, "session_killed",
                             [f"session paused by honeytoken alert: {self.killed}; a human must reset it"])
@@ -551,6 +584,7 @@ class Firewall:
         if self.killed:
             return
         self.killed = reason
+        self._set_state("PAUSED", f"honeytoken: {reason}")
         self.trips += 1
         self._reset_nonce = uuid.uuid4().hex
         for p in self.approvals.list(self.session_id, "pending"):
@@ -558,6 +592,73 @@ class Firewall:
         self.emit("alert", severity="critical", reason=reason, tool=tool, args=args, trips=self.trips,
                   resumable=self.trips < self.settings.max_trips,
                   message="Honeytoken tripped - session paused; human reset required")
+
+    # ----------------------------------------------------- emergency containment
+    def _set_state(self, state: str, reason: str) -> None:
+        self.state_db.execute(
+            "INSERT INTO session_state (session_id, state, reason, changed_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(session_id) DO UPDATE SET state=excluded.state, reason=excluded.reason, "
+            "changed_at=excluded.changed_at", (self.session_id, state, reason, time.time()))
+
+    @property
+    def state(self) -> str:
+        row = self.state_db.one("SELECT state FROM session_state WHERE session_id=?", (self.session_id,))
+        return row["state"] if row else "ACTIVE"
+
+    def contain(self, reason: str = "manual emergency stop") -> dict:
+        """Kill switch (UI-only). Order matters: evidence first, then stop everything."""
+        if self.contained:
+            raise ApprovalError("session is already contained")
+        bundle = json.dumps(forensics.build_bundle(self), sort_keys=True, default=str)
+        digest = hashlib.sha256(bundle.encode()).hexdigest()
+        self.state_db.execute(
+            "INSERT INTO forensic_snapshots (session_id, created_at, reason, sha256, bundle) VALUES (?,?,?,?,?)",
+            (self.session_id, time.time(), reason, digest, bundle))
+        self._set_state("PAUSED", reason)
+        self.contained = reason
+        revoked_lease = self.contract.to_dict()
+        self.contract = IntentContract(message="[lease revoked by emergency stop]", capabilities=set())
+        revoked = []
+        for p in self.approvals.list(self.session_id, "pending"):
+            self.approvals.resolve(p.id, "revoked")
+            revoked.append(p.id)
+        held = self.hold_outbox()
+        info = {"reason": reason, "snapshot_sha256": digest, "revoked_cards": revoked, "held_outbox": held,
+                "revoked_lease": revoked_lease}
+        self.emit("containment", state="PAUSED", **info)
+        return info
+
+    def request_resume(self) -> dict:
+        """Issue a fresh signed resume card (short TTL). Only the UI can redeem it."""
+        if not self.contained:
+            raise ApprovalError("session is not contained")
+        for p in self.approvals.list(self.session_id, "pending"):
+            if p.tool == RESUME_TOOL:
+                self.approvals.resolve(p.id, "superseded")
+        snap = self.state_db.one("SELECT sha256 FROM forensic_snapshots WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                                 (self.session_id,))
+        old_ttl, self.approvals.ttl = self.approvals.ttl, min(self.approvals.ttl, 120.0)
+        try:
+            pa = self.approvals.create(self.session_id, RESUME_TOOL,
+                                       {"session_id": self.session_id, "snapshot_sha256": snap["sha256"] if snap else ""},
+                                       Verdict.PENDING.value, [f"resume after emergency stop: {self.contained}"], [],
+                                       "n/a", extra={"rule": "resume_containment"})
+        finally:
+            self.approvals.ttl = old_ttl
+        self.emit("approval_required", action=pa.to_dict(include_signature=True))
+        return pa.to_dict(include_signature=True)
+
+    def _resume_containment(self, pa) -> dict:
+        self.approvals.resolve(pa.id, "approved")
+        reason, self.contained = self.contained, None
+        self._set_state("ACTIVE", f"resumed after: {reason}")
+        self.clear_context()
+        d = Decision(Verdict.ALLOW, RESUME_TOOL, pa.args, "human_approved",
+                     [f"containment lifted by signed UI approval (card {pa.id})"], pending_id=pa.id)
+        self.emit("approval_resolved", pending_id=pa.id, status="approved", edited=False)
+        self.emit("containment", state="ACTIVE", reason=reason, resumed_by=pa.id)
+        self.emit("decision", decision=d.to_dict())
+        return {"decision": d, "output": {"state": "ACTIVE"}, "message": "resumed"}
 
     def reset_token(self) -> str | None:
         """Given to the UI only (state), never to the model."""
@@ -576,6 +677,7 @@ class Firewall:
         if self.trips >= self.settings.max_trips:
             raise ApprovalError(f"trip limit reached ({self.trips}/{self.settings.max_trips}): start a new session")
         reason, self.killed = self.killed, None
+        self._set_state("ACTIVE", f"reset after honeytoken: {reason}")
         self.clear_context()
         self.emit("session_resumed", reason=reason, trips=self.trips)
 
@@ -587,6 +689,8 @@ class Firewall:
         superseded and a NEW card (new nonce/signature) is issued for the exact
         edited arguments, re-evaluated by policy. The human must approve it."""
         pa = self.approvals.verify(pending_id, signature, self.session_id)
+        if pa.tool == RESUME_TOOL or self.contained:
+            raise ApprovalError("this card cannot be edited")
         args = dict(pa.args)
         for k, v in (edits or {}).items():
             if k not in args and k not in self.EDITABLE:
@@ -621,6 +725,10 @@ class Firewall:
         if edits:
             raise ApprovalError("arguments cannot change after signing; edit the card to get a new one")
         pa = self.approvals.verify(pending_id, signature, self.session_id)
+        if pa.tool == RESUME_TOOL:
+            return self._resume_containment(pa)
+        if self.contained:
+            raise ApprovalError("session is contained: resume it first")
         args = dict(pa.args)
         spec = TOOL_SPECS[pa.tool]
         # Approval is one-shot: the approved values are trusted for THIS action only

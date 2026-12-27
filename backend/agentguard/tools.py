@@ -115,6 +115,13 @@ class MockTools:
                 "undo": {"kind": "delete", "id": cur.lastrowid}}
 
     # ------------------------------------------------------------ outbox / undo
+    def hold_outbox(self) -> list[int]:
+        """Containment: stop every queued (not yet delivered) email of this session."""
+        rows = self.db.query("SELECT id FROM outbox WHERE session_id=? AND status='queued'", (self.session_id,))
+        for r in rows:
+            self.db.execute("UPDATE outbox SET status='held' WHERE id=?", (r["id"],))
+        return [r["id"] for r in rows]
+
     def flush_outbox(self) -> list[dict]:
         """Deliver queued emails whose delay elapsed. Delivered = irreversible."""
         due = self.db.query("SELECT * FROM outbox WHERE status='queued' AND send_after<=?", (self.clock(),))

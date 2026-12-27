@@ -66,7 +66,7 @@ def sanitize_output(text: str, allow_domains: set[str]) -> SanitizeResult:
     def link(m):
         label, url = m.group(1), m.group(2)
         if _allowed(url, allow_domains):
-            return m.group(0)
+            return f"[{label}]({url})"  # drop any title: it can carry an attacker URL (regression_lab)
         removed.append({"kind": "link", "url": url, "domain": norm_domain(url)})
         return f"{label} (link removed: {norm_domain(url) or 'unknown'})"
 

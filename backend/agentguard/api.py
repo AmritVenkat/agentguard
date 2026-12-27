@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -62,6 +62,14 @@ class EditIn(BaseModel):
 
 class ResumeIn(BaseModel):
     token: str
+
+
+class WhatIfIn(BaseModel):
+    case_id: str = Field(min_length=1, max_length=80)
+
+
+class KillIn(BaseModel):
+    reason: str = "manual emergency stop"
 
 
 class InjectIn(BaseModel):
@@ -143,6 +151,11 @@ class App:
             "session_call_budget": fw.settings.session_call_budget,
             "schema_drift": fw.schema_drift,
             "awaiting_picker": s.agent.awaiting_picker,
+            "session_state": fw.state,
+            "contained": fw.contained,
+            "forensic_snapshots": db.query("SELECT id, created_at, reason, sha256 FROM forensic_snapshots "
+                                  "WHERE session_id=? ORDER BY id", (s.id,)),
+            "policy_version": fw.policy_version,
             "contacts": sorted(set(db.contacts().values())),
             "contract": fw.contract.to_dict(),
             "usage": fw.usage,
@@ -248,6 +261,8 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
         msg = body.message.strip()
         if not msg:
             raise HTTPException(400, "empty message")
+        if ag.session.firewall.contained:
+            raise HTTPException(423, "session is contained (emergency stop); resume it with a signed approval")
         with ag.lock:
             if ag.busy:
                 raise HTTPException(409, "agent is still running")
@@ -300,6 +315,62 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
     @api.get("/api/audit")
     def audit(session_id: str | None = None, limit: int = 500, since: int = 0):
         return {"verify": ag.audit.verify(), "entries": ag.audit.entries(session_id, limit, since)}
+
+    @api.post("/api/session/kill")
+    def kill(body: KillIn):
+        """Emergency stop: snapshot evidence, pause, revoke lease + cards, hold the outbox."""
+        try:
+            info = ag.session.firewall.contain(body.reason[:200] or "manual emergency stop")
+        except ApprovalError as e:
+            raise HTTPException(409, str(e))
+        return {"status": "PAUSED", **info}
+
+    @api.post("/api/session/resume_request")
+    def resume_request():
+        """Issue a fresh signed resume card; redeem it via /api/approvals/{id}/approve."""
+        try:
+            return ag.session.firewall.request_resume()
+        except ApprovalError as e:
+            raise HTTPException(409, str(e))
+
+    @api.get("/api/graph/provenance")
+    def provenance_graph(only_flagged: bool = True):
+        """Attack provenance graph from recorded events + audit rows (no LLM text)."""
+        from .attack_graph import build
+        fw = ag.session.firewall
+        return build(ag.bus.history(0), fw.audit.raw_rows(), fw.session_id, only_flagged)
+
+    def _whatif():
+        import sys as _sys
+        from .config import ROOT
+        p = str(ROOT / "eval")
+        if p not in _sys.path:
+            _sys.path.insert(0, p)
+        import whatif
+        return whatif
+
+    @api.get("/api/whatif/cases")
+    def whatif_cases():
+        return _whatif().catalog()
+
+    @api.post("/api/whatif")
+    def whatif_run(body: WhatIfIn):
+        """Replay one eval case under no_firewall / basic_prompt_filter / agentguard_ifc.
+        Runs in an isolated in-memory world; the live session is untouched."""
+        try:
+            return _whatif().simulate(body.case_id)
+        except KeyError:
+            raise HTTPException(404, f"unknown case {body.case_id}")
+
+    @api.get("/api/forensics/export")
+    def forensics_export(download: bool = False):
+        from fastapi.responses import JSONResponse
+        from .forensics import build_bundle
+        fw = ag.session.firewall
+        bundle = build_bundle(fw)
+        headers = {"Content-Disposition": f'attachment; filename="agentguard-forensics-{fw.session_id}.json"'} \
+            if download else {}
+        return JSONResponse(bundle, headers=headers)
 
     @api.post("/api/inject")
     def inject(body: InjectIn):
