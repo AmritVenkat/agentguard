@@ -8,8 +8,9 @@ Every decision event is stamped with:
                      decision was made (equals the pinned hash unless drift)
 
 The forensic bundle carries the raw audit chain (exact stored bytes, so an
-offline verifier can recompute every hash), the pins, the policy version and
-a fingerprint of the approval HMAC secret (never the secret itself).
+offline verifier can recompute every hash), each row's Ed25519 signature and
+the audit public key, the pins, the policy version and a fingerprint of the
+approval HMAC secret (never the secret itself).
 scripts/verify_audit.py checks a bundle with the standard library only.
 """
 from __future__ import annotations
@@ -22,7 +23,7 @@ import time
 from .pins import schema_hash  # noqa: F401  (re-exported for callers)
 from .policy import TOOL_SPECS
 
-BUNDLE_FORMAT = "agentguard-forensics/1"
+BUNDLE_FORMAT = "agentguard-forensics/2"  # /2: rows carry Ed25519 signatures + audit_public_key
 POLICY_REVISION = "ifc-2"  # bump when firewall logic changes in a way settings don't capture
 
 _POLICY_SETTINGS = ("budgets", "tool_budgets", "session_call_budget", "internal_domains", "org_domains",
@@ -66,6 +67,7 @@ def build_bundle(fw, session_id: str | None = None) -> dict:
         "tool_pins": fw.tool_pins,
         "tool_pins_hash": pins_hash(fw.tool_pins),
         "approval_secret_fingerprint": secret_fingerprint(fw.settings.approval_secret),
+        "audit_public_key": fw.audit.public_key_hex,
         "audit_head": rows[-1]["hash"] if rows else "0" * 64,
         "audit": rows,
     }

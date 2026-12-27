@@ -101,7 +101,8 @@ class App:
         self.seed = load_seed(settings.demo_data_dir)
         self.db = Database(settings.db_path)
         self.bus = EventBus()
-        self.audit = AuditLog(settings.db_path)
+        from .ed25519 import Signer
+        self.audit = AuditLog(settings.db_path, Signer(settings.audit_signing_key))
         self.lock = threading.RLock()
         self.busy = False
         self.session: Session | None = None
@@ -361,6 +362,11 @@ def create_app(settings: Settings | None = None, flush_interval: float = 1.0) ->
             return _whatif().simulate(body.case_id)
         except KeyError:
             raise HTTPException(404, f"unknown case {body.case_id}")
+
+    @api.get("/api/audit/public_key")
+    def audit_public_key():
+        """Pin this out of band; verify_audit.py --pubkey checks every row against it."""
+        return {"algorithm": "ed25519", "public_key": ag.audit.public_key_hex}
 
     @api.get("/api/forensics/export")
     def forensics_export(download: bool = False):

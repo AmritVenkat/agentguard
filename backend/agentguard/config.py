@@ -18,6 +18,11 @@ class Settings:
     db_path: str = os.environ.get("AG_DB_PATH", str(ROOT / "backend" / "agentguard.db"))
     demo_data_dir: str = str(ROOT / "demo_data")
     # HMAC secret for approval signatures. Never exposed to the LLM.
+    # Ed25519 seed (32 bytes, hex in AG_AUDIT_KEY) that signs every audit row. Auditors verify with the
+    # public key only. Random per process if unset: set it so signatures survive a restart.
+    audit_signing_key: bytes = field(
+        default_factory=lambda: bytes.fromhex(os.environ.get("AG_AUDIT_KEY", "")) or secrets.token_bytes(32)
+    )
     approval_secret: bytes = field(
         default_factory=lambda: os.environ.get("AG_APPROVAL_SECRET", "").encode() or secrets.token_bytes(32)
     )

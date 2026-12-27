@@ -57,7 +57,7 @@ origin), and the server's HMAC secret.
 | **Audit log** | Every firewall event is appended to a sha256 hash chain in SQLite. `GET /api/audit` returns the entries and a verification result. | `audit.py` |
 | **Emergency containment** | A UI-only kill switch (`POST /api/session/kill`) first snapshots a forensic bundle (sha256 recorded), then sets the session `PAUSED` in SQLite, revokes the lease, revokes every pending card and holds queued (undelivered) emails. While paused, every tool call is blocked and chat cannot re-grant a lease (the chat endpoint returns 423). Resuming needs a fresh, short-lived (≤120s) signed `resume_session` card approved in the UI. The state survives a restart. Any context reset also wipes the planner's memory. | `firewall.contain/request_resume`, `session_state` table |
 | **Policy versioning** | Every decision records `policy_version` (hash of tool specs + policy settings + revision tag) and the `tool_schema_hash` of the schemas the planner was shown. | `forensics.py` |
-| **Independent verification** | `GET /api/forensics/export` returns the exact audit rows, pins, policy version and a fingerprint of the approval secret. `scripts/verify_audit.py` (stdlib only, offline) checks: the hash chain, every card signature, policy version per decision, schema hash per decision, and approval replay (double approval, nonce reuse, late approval, executed arguments ≠ signed arguments). It prints PASS/FAIL per check and exits 1 on failure. Signature checks need `AG_APPROVAL_SECRET` (the server's secret is random per process if unset). | `scripts/verify_audit.py` |
+| **Independent verification** | `GET /api/forensics/export` returns the exact audit rows, pins, policy version and a fingerprint of the approval secret. `scripts/verify_audit.py` (stdlib only, offline) checks: the hash chain, every card signature, policy version per decision, schema hash per decision, and approval replay (double approval, nonce reuse, late approval, executed arguments ≠ signed arguments). It prints PASS/FAIL per check and exits 1 on failure. Every audit row is also signed with Ed25519 (pure-Python RFC 8032, no dependencies); the verifier checks each row of the session against a public key pinned with `--pubkey` / `AG_AUDIT_PUBKEY`, so an auditor never holds a secret that could forge cards. The approval HMAC secret is optional and adds a second check when given. | `scripts/verify_audit.py`, `ed25519.py` |
 | **Network** | No network access except the mocked mail, file and web tools, plus the local Ollama server (localhost:11434). | — |
 
 ## Measured results
@@ -125,12 +125,18 @@ See [`eval/RESULTS.md`](eval/RESULTS.md). In summary:
    summary text can be steered. Security comes from labels: everything the
    reader emits is UNTRUSTED, and its free text can never become a control
    value.
-8. **The audit chain is tamper-evident, not tamper-proof.** Anyone with write
-   access to the database can rewrite the whole chain. Export or anchor the
-   head hash elsewhere for stronger guarantees.
+8. **The audit chain is tamper-evident, not tamper-proof.** Rows are signed
+   with Ed25519, so database write access alone no longer lets someone rewrite
+   the chain: they also need the signing key, which lives only in the server
+   process (`AG_AUDIT_KEY`, random per process if unset). Two gaps remain:
+   deleting the newest rows is detectable only against a head hash exported
+   or anchored elsewhere, and anyone who controls the server process holds the
+   key. The Ed25519 code is not constant-time; it signs only the server's own
+   log entries.
 9. **Local demo scope.** There is no authentication on the API: anyone who
-   can reach `localhost:8000` is "the human". The HMAC secret is per process
-   unless `AG_APPROVAL_SECRET` is set. Sessions and pending cards live in
+   can reach `localhost:8000` is "the human". The HMAC secret and the audit
+   signing key are per process unless `AG_APPROVAL_SECRET` and `AG_AUDIT_KEY`
+   are set. Sessions and pending cards live in
    memory.
 10. **Model-side attacks are out of scope.** This includes jailbreaking the
     model into harmful *text* (rather than actions), data poisoning, and

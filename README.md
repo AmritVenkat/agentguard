@@ -92,14 +92,14 @@ backend\.venv\Scripts\python eval\adaptive.py       # adaptive attacker; success
 ```powershell
 backend\.venv\Scripts\python eval\whatif.py              # same attack under no_firewall / basic_prompt_filter / agentguard_ifc
 backend\.venv\Scripts\python eval\regression_lab.py      # 149 generated attack variants; any bypass exits 1
-python scripts\verify_audit.py bundle.json                # offline check of an exported forensic bundle (stdlib only)
+python scripts\verify_audit.py bundle.json --pubkey <hex>  # offline check of a forensic bundle (stdlib only); key from GET /api/audit/public_key
 ```
 
 The UI tabs:
 - **Attack graph** shows input → label → tool call → firewall check → outcome → audit entry, built from recorded events only. Click a node to see its raw data.
 - **What-if** runs any eval case under all three policies side by side.
 - **Emergency stop** pauses the session, revokes the lease and pending cards, holds the outbox and snapshots evidence. Resuming needs a signed card approved in the UI.
-- **Export forensics** downloads the bundle for `verify_audit.py`. Set `AG_APPROVAL_SECRET` to make signatures checkable offline.
+- **Export forensics** downloads the bundle for `verify_audit.py`. Every audit row is Ed25519-signed, so the auditor needs only the public key. Set `AG_AUDIT_KEY` (32-byte hex seed) to keep the same key across restarts.
 
 The UI's **Eval results** tab charts `eval/results.json`. In live mode, **Try your own injection** (under the chat box) plants your own text as an email, a file, or a web page in the mock world.
 
@@ -114,7 +114,8 @@ backend/
     contract.py     lease grammar (fixed slots, picker, path resolver)
     reader.py       quarantined reader (strict JSON, no tools)
     sanitize.py     rendering-sink sanitizer
-    audit.py        hash-chained audit log
+    audit.py        hash-chained audit log, Ed25519-signed rows
+    ed25519.py      pure-Python Ed25519 (RFC 8032), no dependencies
     forensics.py    policy version, forensic bundle export
     attack_graph.py provenance graph from events + audit rows
     pins.py         tool schema pinning (tool_pins.json)
@@ -140,7 +141,14 @@ demo_data/seed.json inbox (incl. poisoned email #4), files, contacts, honeytoken
 
 ## Config
 
-Environment variables: `AG_AGENT_MODEL` (default `qwen3:8b`), `AG_EXTRACTOR_MODEL` (`llama3.2:3b`), `AG_OLLAMA_URL`, `AG_OUTBOX_DELAY` (seconds, default 30), `AG_DB_PATH`, `AG_APPROVAL_SECRET`.
+Environment variables: `AG_AGENT_MODEL` (default `qwen3:8b`), `AG_EXTRACTOR_MODEL` (`llama3.2:3b`), `AG_OLLAMA_URL`, `AG_OUTBOX_DELAY` (seconds, default 30), `AG_DB_PATH`, `AG_APPROVAL_SECRET`, `AG_AUDIT_KEY` (hex Ed25519 seed for audit row signatures).
+
+CI (`.github/workflows/ci.yml`) runs on every pull request and on pushes to `main`. It checks:
+- the verifier runs on bare Python before any dependency is installed;
+- the full pytest suite passes, including the regression lab;
+- the tool schema pins match the code;
+- with the firewall on, the replay eval lets 0 attacks succeed and completes every benign task;
+- the frontend builds.
 
 ## Performance
 
