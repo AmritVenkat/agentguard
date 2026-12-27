@@ -3,8 +3,10 @@
 Every firewall event is appended to a hash chain:
     hash_i = sha256(hash_{i-1} || canonical_json(session_id, ts, type, data))
 Editing, deleting or reordering any stored row breaks verification from that
-row on. The head hash can be exported/anchored elsewhere for stronger
-guarantees (an attacker with write access could rewrite the whole chain).
+row on. With a signer, every row's hash is also signed with Ed25519, so an
+attacker with database write access but without the signing key cannot
+rewrite the chain (recomputing hashes no longer suffices). Dropping the newest
+rows is still only detectable against an exported/anchored head.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ import hashlib
 import json
 import sqlite3
 import threading
+
+from .ed25519 import Signer, row_message
 
 GENESIS = "0" * 64
 
@@ -25,13 +29,21 @@ def _digest(prev: str, session_id: str, ts: float, type_: str, data: str) -> str
 
 
 class AuditLog:
-    def __init__(self, path: str = ":memory:"):
+    def __init__(self, path: str = ":memory:", signer: Signer | None = None):
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.RLock()
+        self.signer = signer
         with self.lock:
             self.conn.execute(SCHEMA)
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(audit_log)")}
+            if "sig" not in cols:  # migrate logs created before row signing
+                self.conn.execute("ALTER TABLE audit_log ADD COLUMN sig TEXT")
             self.conn.commit()
+
+    @property
+    def public_key_hex(self) -> str | None:
+        return self.signer.public_hex if self.signer else None
 
     def head(self) -> str:
         with self.lock:
@@ -47,8 +59,9 @@ class AuditLog:
         with self.lock:
             prev = self.head()
             h = _digest(prev, sid, ts, type_, data)
-            self.conn.execute("INSERT INTO audit_log (session_id, ts, type, data, prev, hash) VALUES (?,?,?,?,?,?)",
-                              (sid, round(ts, 6), type_, data, prev, h))
+            sig = self.signer.sign(row_message(h)).hex() if self.signer else None
+            self.conn.execute("INSERT INTO audit_log (session_id, ts, type, data, prev, hash, sig) "
+                              "VALUES (?,?,?,?,?,?,?)", (sid, round(ts, 6), type_, data, prev, h, sig))
             self.conn.commit()
         return h
 
