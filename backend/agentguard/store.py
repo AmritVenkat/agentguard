@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, session
     status TEXT DEFAULT 'queued');  -- queued | delivered | undone
 CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
     path TEXT, content TEXT, action TEXT, created_at REAL, restored INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS session_state (session_id TEXT PRIMARY KEY, state TEXT NOT NULL,
+    reason TEXT, changed_at REAL);  -- ACTIVE | PAUSED (not reset with the world: evidence)
+CREATE TABLE IF NOT EXISTS forensic_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+    created_at REAL, reason TEXT, sha256 TEXT, bundle TEXT);
 CREATE TABLE IF NOT EXISTS http_log (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
     url TEXT, created_at REAL);
 """
@@ -35,6 +39,11 @@ class Database:
         self.lock = threading.RLock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            for t in ("outbox", "drafts"):  # migrate DBs created before attachments existed
+                try:
+                    self.conn.execute(f"ALTER TABLE {t} ADD COLUMN attachments TEXT DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         with self.lock:

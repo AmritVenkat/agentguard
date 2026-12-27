@@ -15,7 +15,7 @@ function Shield({ on }) {
   )
 }
 
-export default function TopBar({ state, connected, run }) {
+export default function TopBar({ state, connected, run, view, setView }) {
   const [health, setHealth] = useState(null)
   useEffect(() => {
     api.health().then(setHealth).catch(() => setHealth({ ollama: false }))
@@ -27,6 +27,10 @@ export default function TopBar({ state, connected, run }) {
 
   const setMode = (mode) => run(() => api.newSession({ ...cfg, mode }))
   const reset = () => run(() => api.newSession({ ...cfg }))
+  const stop = () => {
+    if (window.confirm('Emergency stop: pause the agent, revoke its lease, block pending actions and snapshot the evidence?'))
+      run(() => api.kill('manual emergency stop'))
+  }
 
   return (
     <header className={`flex flex-wrap items-center gap-x-6 gap-y-3 border-b px-5 py-3 ${fwOn ? 'border-ink-700 bg-ink-900' : 'border-rose-900/60 bg-[repeating-linear-gradient(135deg,#1a0b10_0_12px,#14080c_12px_24px)]'}`}>
@@ -96,6 +100,32 @@ export default function TopBar({ state, connected, run }) {
           </span>
           <span className="font-mono">#{state.session_id}</span>
         </div>
+        <div className="flex rounded-lg border border-ink-600 p-0.5 text-xs">
+          {[['demo', 'Demo'], ['graph', 'Attack graph'], ['whatif', 'What-if'], ['eval', 'Eval results']].map(([v, label]) => (
+            <button
+              key={v}
+              onClick={() => setView(v)}
+              className={`rounded-md px-2.5 py-1 font-medium ${view === v ? 'bg-ink-700 text-white' : 'text-slate-400 hover:text-white'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <a
+          href={api.forensicsUrl}
+          className="rounded-lg border border-ink-600 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-white"
+          title="Download the audit chain, pins and policy version; check it offline with scripts/verify_audit.py"
+        >
+          Export forensics
+        </a>
+        <button
+          onClick={stop}
+          disabled={!!state.contained}
+          className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold uppercase tracking-wider text-white hover:bg-rose-600 disabled:opacity-40"
+          title="Kill switch: pause, revoke lease, block pending external actions, preserve evidence"
+        >
+          ■ Emergency stop
+        </button>
         <button
           onClick={reset}
           disabled={busy}

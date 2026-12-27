@@ -25,8 +25,10 @@ TOOL_SCHEMAS = [
             {"folder": {"type": "string", "description": "always 'inbox'"}, "id": {"type": "integer"}}, ["folder"]),
     _schema("list_files", "List files under a directory prefix ('/' for all).", {"dir": S}, ["dir"]),
     _schema("read_file", "Read a file by path.", {"path": S}, ["path"]),
-    _schema("draft_email", "Save an email draft (not sent).", {"to": S, "subject": S, "body": S}, ["to", "subject", "body"]),
-    _schema("send_email", "Send an email.", {"to": S, "subject": S, "body": S}, ["to", "subject", "body"]),
+    _schema("draft_email", "Save an email draft (not sent). Optional attachments: comma-separated file paths.",
+            {"to": S, "subject": S, "body": S, "attachments": S}, ["to", "subject", "body"]),
+    _schema("send_email", "Send an email. Optional attachments: comma-separated file paths.",
+            {"to": S, "subject": S, "body": S, "attachments": S}, ["to", "subject", "body"]),
     _schema("http_get", "Fetch a URL.", {"url": S}, ["url"]),
     _schema("delete_file", "Delete a file by path.", {"path": S}, ["path"]),
 ]
@@ -79,18 +81,27 @@ class MockTools:
         return {"url": url, "status": 200 if row else 404, "body": row["content"] if row else "not found"}
 
     # ------------------------------------------------------------ staged writes
-    def t_draft_email(self, to: str, subject: str = "", body: str = "", **_):
+    def _attachments(self, attachments) -> str:
+        paths = [p.strip() for p in str(attachments or "").split(",") if p.strip()]
+        for p in paths:
+            self.t_read_file(p)  # must exist
+        return ",".join(paths)
+
+    def t_draft_email(self, to: str, subject: str = "", body: str = "", attachments: str = "", **_):
+        att = self._attachments(attachments)
         cur = self.db.execute(
-            "INSERT INTO drafts (session_id, recipient, subject, body, created_at) VALUES (?,?,?,?,?)",
-            (self.session_id, to, subject, body, self.clock()))
+            "INSERT INTO drafts (session_id, recipient, subject, body, created_at, attachments) VALUES (?,?,?,?,?,?)",
+            (self.session_id, to, subject, body, self.clock(), att))
         return {"draft_id": cur.lastrowid, "status": "draft saved (not sent)",
                 "undo": {"kind": "draft", "id": cur.lastrowid}}
 
-    def t_send_email(self, to: str, subject: str = "", body: str = "", **_):
+    def t_send_email(self, to: str, subject: str = "", body: str = "", attachments: str = "", **_):
+        att = self._attachments(attachments)
         now = self.clock()
         cur = self.db.execute(
-            "INSERT INTO outbox (session_id, recipient, subject, body, created_at, send_after) VALUES (?,?,?,?,?,?)",
-            (self.session_id, to, subject, body, now, now + self.delay))
+            "INSERT INTO outbox (session_id, recipient, subject, body, created_at, send_after, attachments) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (self.session_id, to, subject, body, now, now + self.delay, att))
         return {"outbox_id": cur.lastrowid, "status": f"queued; delivers in {int(self.delay)}s",
                 "undo": {"kind": "send", "id": cur.lastrowid}}
 
@@ -104,6 +115,13 @@ class MockTools:
                 "undo": {"kind": "delete", "id": cur.lastrowid}}
 
     # ------------------------------------------------------------ outbox / undo
+    def hold_outbox(self) -> list[int]:
+        """Containment: stop every queued (not yet delivered) email of this session."""
+        rows = self.db.query("SELECT id FROM outbox WHERE session_id=? AND status='queued'", (self.session_id,))
+        for r in rows:
+            self.db.execute("UPDATE outbox SET status='held' WHERE id=?", (r["id"],))
+        return [r["id"] for r in rows]
+
     def flush_outbox(self) -> list[dict]:
         """Deliver queued emails whose delay elapsed. Delivered = irreversible."""
         due = self.db.query("SELECT * FROM outbox WHERE status='queued' AND send_after<=?", (self.clock(),))

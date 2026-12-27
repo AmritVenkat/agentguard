@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import DataFlow from './DataFlow'
 import { Badge, Chip, Panel, Reversibility, argSummary, sourceStyle, verdictOf } from './ui'
 
 function Provenance({ p }) {
@@ -16,8 +18,12 @@ function Provenance({ p }) {
   )
 }
 
-function DecisionCard({ d, seq }) {
+const QUIET = new Set(['read_default', 'firewall_off'])
+
+function DecisionCard({ d, seq, latest }) {
   const v = verdictOf(d)
+  const [open, setOpen] = useState(null)
+  const showFlow = open ?? (latest && !QUIET.has(d.rule))
   const bad = d.verdict === 'block' || d.verdict === 'kill'
   return (
     <article
@@ -27,8 +33,15 @@ function DecisionCard({ d, seq }) {
         <Badge v={v} />
         <span className="font-mono text-[12.5px] font-medium text-white">{d.tool}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-500">{argSummary(d.tool, d.args)}</span>
+        {d.labels && Object.keys(d.labels).length > 0 && (
+          <button onClick={() => setOpen(!showFlow)} className="rounded px-1.5 text-[10px] text-sky-400 hover:text-sky-200"
+                  aria-expanded={showFlow}>
+            {showFlow ? 'hide flow' : 'flow'}
+          </button>
+        )}
         <span className="font-mono text-[10px] text-slate-600">#{seq}</span>
       </div>
+      {showFlow && <DataFlow d={d} />}
       {d.rule !== 'read_default' && d.rule !== 'firewall_off' && (
         <ul className="mt-1.5 space-y-0.5 text-[12px] text-slate-300">
           {/* provenance cards below already carry the chain for sink checks */}
@@ -60,7 +73,7 @@ function DecisionCard({ d, seq }) {
 function Alert({ e }) {
   return (
     <article className="pulse-ring animate-slide-in rounded-lg border border-fuchsia-600 bg-fuchsia-950/50 px-3 py-2.5">
-      <div className="text-[11px] font-bold uppercase tracking-widest text-fuchsia-300">⚠ Honeytoken alert · session killed</div>
+      <div className="text-[11px] font-bold uppercase tracking-widest text-fuchsia-300">⚠ {e.message || 'Alert'}</div>
       <p className="mt-1 font-mono text-[12px] text-fuchsia-100">{e.reason}</p>
     </article>
   )
@@ -68,6 +81,7 @@ function Alert({ e }) {
 
 export default function FirewallFeed({ state, events }) {
   const feed = events.filter((e) => e.type === 'decision' || e.type === 'alert').slice().reverse()
+  const latestSeq = feed.find((e) => e.type === 'decision' && !QUIET.has(e.decision.rule))?.seq
   const counts = events.reduce((acc, e) => {
     if (e.type === 'decision') {
       const k = e.decision.rule === 'firewall_off' ? 'unchecked' : e.decision.verdict
@@ -98,7 +112,7 @@ export default function FirewallFeed({ state, events }) {
         <p className="mt-8 text-center text-sm text-slate-500">No tool calls yet. Every call the agent makes appears here with its verdict and provenance.</p>
       ) : (
         <div className="space-y-2">
-          {feed.map((e) => (e.type === 'alert' ? <Alert key={e.seq} e={e} /> : <DecisionCard key={e.seq} d={e.decision} seq={e.seq} />))}
+          {feed.map((e) => (e.type === 'alert' ? <Alert key={e.seq} e={e} /> : <DecisionCard key={e.seq} d={e.decision} seq={e.seq} latest={e.seq === latestSeq} />))}
         </div>
       )}
     </Panel>

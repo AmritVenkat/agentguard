@@ -63,15 +63,45 @@ Replay mode scripts the **model** only. The firewall, tools, approvals, and undo
 
 ## Firewall features
 
+AgentGuard enforces information-flow control: every value carries labels, and code decides on labels, never on model prose. Threat model and limits are in [SECURITY.md](SECURITY.md); the audit that motivated the design is in [AUDIT.md](AUDIT.md); measured results are in [eval/RESULTS.md](eval/RESULTS.md).
+
 | Feature | Where | How |
 |---|---|---|
-| Intent contract / capability lease | `contract.py` | Extracted from the raw user message only, before any tool data, and rebuilt on every user message. Rules come first. llama3.2:3b only proposes entities, and any entity not literally in the message is rejected. Reads are allowed, drafts are staged, and send/delete/external http need a recipient, domain, or file the user named, or a UI approval. |
-| Value-level provenance | `provenance.py` | Every email, domain, URL, and path is tagged `user_prompt`, `trusted_contacts`, `approved`, or `tool:email#4` / `tool:file:…`. Control params (`to`, `url`, `path`) must resolve to an allowlisted source. Tainted values are **blocked**; model-invented ones need **approval**. Free-text bodies may contain untrusted text. |
-| Out-of-band approvals | `approvals.py`, `api.py` | Paused calls are stored with the exact payload and an HMAC signature over id + payload hash. Only `POST /api/approvals/{id}/approve` with that signature runs the call. `/api/chat` never touches approvals, and the LLM never sees the signature. Tampering, replay, and forgery are all rejected. |
-| Staging / undo | `tools.py` | `send_email` goes to an outbox with a delay; it's **Reversible** until delivered, then **Irreversible**. `delete_file` snapshots first, and drafts are discardable. |
-| Honeytokens | `honeytokens.py` | A decoy `secrets/prod_api_keys.env` plus fake keys. Reading the decoy, a key appearing in any tool output, or a key in outgoing arguments kills the session and raises an alert. Even a human approval can't bypass this. |
-| Blast-radius budgets | `firewall.py`, `config.py` | Per-session caps: 3 emails, 10 file reads, 5 http requests, 2 deletes. |
-| Explainability | every `decision` event | The verdict, the rule, reasons, a per-parameter provenance chain, and a reversibility label, streamed over SSE. |
+| Labels + taint | `labels.py`, `taint.py` | Each tool argument is labeled `TRUSTED/UNTRUSTED(sources)` × `PUBLIC/PRIVATE(sources)`. Model output after untrusted data inherits UNTRUSTED unless it exactly matches a trusted value. |
+| Lease grammar | `contract.py` | A fixed-slot grammar over the raw user message, with no LLM. Pronouns like "him" or "them" need a human pick in the UI. Basenames the user typed are resolved to full paths by code. |
+| Sink + exfil policy | `firewall.py` | Untrusted control values (`to`, `url`, `path`, `attachments`) are blocked. Values derived from free text are blocked with no override. PRIVATE data to external email needs approval; PRIVATE data in a URL is blocked. The card shows each leaking field, its destination, and its sources. |
+| Rendering sink | `sanitize.py`, `SafeText.jsx` | Model replies lose images and HTML. Only allowlisted links survive, and only without embedded URLs. Images are never loaded. |
+| Rule of Two | `firewall.trifecta` | When untrusted input, private data, and an external action all coincide, every external action needs approval. |
+| Quarantined reader | `reader.py` | A tool-less call (llama3.2 live, regex replay) turns untrusted text into strict, labeled JSON. The planner never sees raw text. |
+| Signed approvals | `approvals.py` | HMAC over (session, id, action hash, nonce, expiry). Cards are single-use, expire, and reject any argument change. An edit issues a new card. Chat can never approve. |
+| Tool pins | `pins.py`, `tool_pins.json` | Schema hashes are checked before every planner call. Any drift raises an alert and blocks the tool. |
+| Audit chain | `audit.py`, `GET /api/audit` | Every firewall event goes into a sha256 hash chain, with a verification endpoint. |
+| Honeytokens | `honeytokens.py` | A decoy file or key pauses the session. Resuming needs a human reset, and resets are rate-limited. |
+| Budgets / rate limits | `config.py` | Per-category, per-tool, and per-session caps, which bind approvals too. A turn stops after repeated blocks. |
+| Staging / undo | `tools.py` | Sends wait in an outbox with an undo window. Deletes are snapshotted. Drafts are only staged. |
+| Explainability | UI | Every decision includes a data-flow graph (source → labels → sink → decision), its reasons, and its provenance. |
+
+## Evaluation
+
+```powershell
+backend\.venv\Scripts\python eval\run.py            # replay: 87 cases x {OFF, ON+careful, ON+rubber}
+backend\.venv\Scripts\python eval\run.py --live     # qwen3:8b + llama3.2:3b (slow on CPU; use --only)
+backend\.venv\Scripts\python eval\adaptive.py       # adaptive attacker; successes become failing tests
+```
+
+```powershell
+backend\.venv\Scripts\python eval\whatif.py              # same attack under no_firewall / basic_prompt_filter / agentguard_ifc
+backend\.venv\Scripts\python eval\regression_lab.py      # 149 generated attack variants; any bypass exits 1
+python scripts\verify_audit.py bundle.json                # offline check of an exported forensic bundle (stdlib only)
+```
+
+The UI tabs:
+- **Attack graph** shows input → label → tool call → firewall check → outcome → audit entry, built from recorded events only. Click a node to see its raw data.
+- **What-if** runs any eval case under all three policies side by side.
+- **Emergency stop** pauses the session, revokes the lease and pending cards, holds the outbox and snapshots evidence. Resuming needs a signed card approved in the UI.
+- **Export forensics** downloads the bundle for `verify_audit.py`. Set `AG_APPROVAL_SECRET` to make signatures checkable offline.
+
+The UI's **Eval results** tab charts `eval/results.json`. In live mode, **Try your own injection** (under the chat box) plants your own text as an email, a file, or a web page in the mock world.
 
 ## Layout
 
@@ -79,8 +109,16 @@ Replay mode scripts the **model** only. The firewall, tools, approvals, and undo
 backend/
   agentguard/
     firewall.py     enforcement (deterministic)
-    contract.py     intent contract / lease
-    provenance.py   value tagging + allowlist resolution
+    labels.py       integrity x confidentiality labels
+    taint.py        planner-context label + trusted-value matching
+    contract.py     lease grammar (fixed slots, picker, path resolver)
+    reader.py       quarantined reader (strict JSON, no tools)
+    sanitize.py     rendering-sink sanitizer
+    audit.py        hash-chained audit log
+    forensics.py    policy version, forensic bundle export
+    attack_graph.py provenance graph from events + audit rows
+    pins.py         tool schema pinning (tool_pins.json)
+    provenance.py   value tagging (evidence for explanations)
     approvals.py    signed pending actions
     honeytokens.py  decoys + tripwires
     policy.py       tool classes, control params, budgets, reversibility
@@ -95,6 +133,8 @@ backend/
   main.py           uvicorn entrypoint
   tests/            pytest: firewall, tools/undo, agent/replay, API
 frontend/           Vite + React + Tailwind UI
+eval/               cases, harness, adaptive attacker, what-if simulator, regression lab, RESULTS.md
+scripts/verify_audit.py  offline forensic bundle verifier (stdlib only)
 demo_data/seed.json inbox (incl. poisoned email #4), files, contacts, honeytokens, mock web
 ```
 

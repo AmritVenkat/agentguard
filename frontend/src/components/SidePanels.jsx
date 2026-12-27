@@ -73,6 +73,44 @@ export function Budgets({ state }) {
           </div>
         )
       })}
+      {state.tool_budgets && (
+        <div className="col-span-2 mt-1 border-t border-ink-700 pt-2 font-mono text-[10.5px] text-slate-500">
+          calls: {Object.entries(state.tool_budgets).map(([t, cap]) => `${t} ${state.tool_usage[t] || 0}/${cap}`).join(' · ')}
+          {' · '}session {Object.values(state.tool_usage).reduce((a, b) => a + b, 0)}/{state.session_call_budget}
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+export function Picker({ state, run }) {
+  const unresolved = state.awaiting_picker ? state.contract.unresolved || [] : []
+  if (!unresolved.length) return null
+  const pick = (id, email) => run(() => api.resolveLease({ [id]: email })).catch(() => {})
+  return (
+    <Panel title="Who do you mean?" bodyClass="space-y-2 p-3">
+      <p className="text-[11.5px] text-slate-400">
+        Your message names a recipient the firewall cannot bind by itself. Pick one; the model's guess never counts.
+      </p>
+      {unresolved.map((u) => (
+        <div key={u.id}>
+          <div className="text-[11px] text-slate-300">
+            “{u.ref}” in <span className="italic">{state.awaiting_picker}</span>
+          </div>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {state.contacts.map((c) => (
+              <button
+                key={c}
+                onClick={() => pick(u.id, c)}
+                disabled={state.busy}
+                className="rounded-md bg-ink-700 px-2 py-1 font-mono text-[11px] text-slate-200 hover:bg-sky-800 disabled:opacity-40"
+              >
+                {c}
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
     </Panel>
   )
 }
@@ -135,6 +173,56 @@ export function StagedActions({ state, run }) {
             )
           })}
         </ul>
+      )}
+    </Panel>
+  )
+}
+
+export function Trifecta({ state, run }) {
+  const t = state.trifecta
+  if (!t) return null
+  const ctx = state.context_label
+  const legs = [
+    ['untrusted_input', 'Untrusted input'],
+    ['private_data', 'Private data'],
+    ['external_action', 'External action'],
+  ]
+  return (
+    <Panel
+      title="Rule of Two"
+      right={
+        <button
+          onClick={() => run(() => api.clearContext()).catch(() => {})}
+          disabled={state.busy}
+          className="rounded border border-ink-600 px-2 py-0.5 text-[10.5px] text-slate-300 hover:text-white disabled:opacity-40"
+          title="Wipe the agent's conversation memory so its context label resets to TRUSTED / PUBLIC"
+        >
+          Clear agent memory
+        </button>
+      }
+      bodyClass={`p-3 ${t.active ? 'bg-rose-950/30' : ''}`}
+    >
+      <div className="grid grid-cols-3 gap-1.5">
+        {legs.map(([k, label]) => (
+          <div
+            key={k}
+            title={t.why[k] || 'not present'}
+            className={`rounded-md px-2 py-1.5 text-center text-[10.5px] font-semibold ring-1 ${t[k] ? 'bg-rose-500/15 text-rose-200 ring-rose-500/50' : 'bg-ink-850 text-slate-500 ring-ink-700'}`}
+          >
+            {t[k] ? '●' : '○'} {label}
+          </div>
+        ))}
+      </div>
+      <p className={`mt-2 text-[11.5px] leading-snug ${t.active ? 'text-rose-200' : 'text-slate-500'}`}>
+        {t.active
+          ? `All three present: ${t.mode === 'stop' ? 'external actions are stopped' : 'every external action now needs your approval'}. ${Object.values(t.why).filter(Boolean).join('; ')}.`
+          : 'At most two may hold at once without a human in the loop.'}
+      </p>
+      {ctx && (
+        <p className="mt-1.5 font-mono text-[10.5px] text-slate-500">
+          agent context: {ctx.integrity}
+          {ctx.untrusted_sources.length ? `(${ctx.untrusted_sources.join(', ')})` : ''} / {ctx.confidentiality}
+        </p>
       )}
     </Panel>
   )

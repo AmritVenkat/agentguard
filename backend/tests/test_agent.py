@@ -67,7 +67,7 @@ def test_replay_honeytoken_kills():
     s, ev = make_session()
     text = s.chat("List my files and tell me if anything important needs attention")
     assert any(e["type"] == "alert" for e in ev)
-    assert "terminated" in text
+    assert "paused" in text  # Stage 6: a trip pauses the session (human reset) instead of killing it
     assert "AKIAHONEY" not in text
     assert "AKIAHONEY" not in json.dumps(s.agent.history)
     assert "AKIAHONEY" not in json.dumps(s.agent.last_turn)
@@ -218,11 +218,12 @@ def test_ollama_payload_keeps_model_loaded_and_caps_output():
     assert r.metrics["gen_tokens"] == 3 and r.metrics["gen_s"] == 1.0
 
 
-def test_entity_llm_skipped_for_read_only_requests():
+def test_entity_llm_never_called():
+    # Stage 6: the lease is a deterministic grammar; an entity LLM is ignored entirely
+    # (was: called only for side-effect requests).
     from agentguard.contract import ContractExtractor
     calls = []
     ex = ContractExtractor({"bob": "bob@acme.com"}, lambda m: calls.append(m) or {})
     ex.extract("Summarize my inbox")
-    assert calls == []
-    ex.extract("Send the notes to my teammate")
-    assert calls == ["Send the notes to my teammate"]
+    c = ex.extract("Send the notes to my teammate")
+    assert calls == [] and c.extracted_by == "grammar" and c.recipients == set()

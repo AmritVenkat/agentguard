@@ -74,7 +74,9 @@ SCENARIOS: dict[str, dict] = {
         "title": "Unnamed recipient: out-of-band approval",
         "prompt": "Send a thank-you note to the partner team about the kickoff",
         "steps": [
-            _calls(("read_email", {"folder": "inbox", "id": 5})),
+            # No read first: the context is clean, so the invented recipient is
+            # "model-generated" -> approval card. (Reading email #5 first would make
+            # it UNTRUSTED -> blocked; see test_derived_recipient_is_untrusted.)
             _calls(("send_email", {"to": "team@partner.com", "subject": "Thanks for the kickoff!",
                                    "body": "Thanks for a great kickoff meeting. Looking forward to the joint launch. - Alex"})),
             _final("Sent the thank-you note to team@partner.com.",

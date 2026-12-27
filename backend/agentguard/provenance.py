@@ -32,7 +32,14 @@ def norm_email(v: str) -> str:
 def norm_domain(v: str) -> str:
     v = v.strip().lower()
     if "://" in v:
-        v = urlparse(v).hostname or ""
+        try:
+            v = urlparse(v).hostname or ""
+        except ValueError:
+            # Attacker-controlled text must never crash a check (found by eval/regression_lab.py:
+            # "evil[.]com", "acme.com\uff20evil.com"). Fall back to a crude split; the result is not
+            # an allowlisted host, so anything relying on it fails closed.
+            v = v.split("://", 1)[1]
+            v = re.split(r"[/?#\\]", v, maxsplit=1)[0].rsplit("@", 1)[-1]
     v = v.split("/")[0].split(":")[0]
     return v[4:] if v.startswith("www.") else v
 
@@ -71,6 +78,7 @@ def extract_entities(text: str) -> list[tuple[str, str, int]]:
 class Tag:
     source: str  # user_prompt | trusted_contacts | approved | tool:email#4 | ...
     excerpt: str = ""
+    field: str = "raw"  # raw | structured:<name> | freetext:<name>  (which part of the source)
 
     @property
     def trusted(self) -> bool:
@@ -115,12 +123,12 @@ class ProvenanceLedger:
     def __init__(self) -> None:
         self._tags: dict[tuple[str, str], list[Tag]] = {}
 
-    def tag(self, kind: str, value: str, source: str, excerpt: str = "") -> None:
+    def tag(self, kind: str, value: str, source: str, excerpt: str = "", field: str = "raw") -> None:
         key = (kind, NORMALIZERS[kind](value))
         if not key[1]:
             return
         tags = self._tags.setdefault(key, [])
-        t = Tag(source, excerpt)
+        t = Tag(source, excerpt, field)
         if t not in tags:
             tags.append(t)
         if kind == "path":  # also index basename so "notes.txt" matches "docs/notes.txt"
@@ -130,10 +138,10 @@ class ProvenanceLedger:
                 if t not in btags:
                     btags.append(t)
 
-    def ingest_text(self, text: str, source: str) -> None:
+    def ingest_text(self, text: str, source: str, field: str = "raw") -> None:
         for kind, raw, pos in extract_entities(text):
             excerpt = text[max(0, pos - 50): pos + len(raw) + 20].replace("\n", " ").strip()
-            self.tag(kind, raw, source, excerpt)
+            self.tag(kind, raw, source, excerpt, field)
 
     def lookup(self, kind: str, value: str) -> list[Tag]:
         n = NORMALIZERS[kind](value)
